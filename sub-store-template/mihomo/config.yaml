@@ -32,12 +32,6 @@ ipv6: true
 unified-delay: true # 去除握手等额外延迟
 tcp-concurrent: true # 同时对所有ip进行连接，返回延迟最低的地址
 
-# find-process-mode has 3 values:always, strict, off
-# - always, 开启，强制匹配所有进程
-# - strict, 默认，由 mihomo 判断是否开启
-# - off, 不匹配进程，推荐在路由器上使用此模式
-find-process-mode: strict
-
 #keep-alive-idle: 600
 #keep-alive-interval: 15
 #disable-keep-alive: false
@@ -62,7 +56,6 @@ tun:
   strict-route: true
   dns-hijack:
     - "any:53"
-    - "tcp://any:53"
 
 # 域名嗅探
 sniffer:
@@ -75,6 +68,8 @@ sniffer:
       ports: [80, 8080-8880]
     TLS:
       ports: [443, 8443]
+    QUIC:
+      ports: [443, 8443]
   skip-domain:
     - "Mijia Cloud"
     - "+.push.apple.com"
@@ -83,12 +78,11 @@ sniffer:
 dns:
   enable: true
   cache-algorithm: arc
-  prefer-h3: false
-  ipv6: false
+  ipv6: true
   respect-rules: true
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
-  fake-ip-filter-mode: blacklist
+  fake-ip-range6: 2001:2::/64
   fake-ip-filter:
     - "rule-set:private_domain"
     - localhost.ptlogin2.qq.com
@@ -100,7 +94,6 @@ dns:
     - "+.pool.ntp.org"
     - "+.stun.*.*"
     - "+.stun.*.*.*"
-  fake-ip-ttl: 1
   # 仅用于解析 DoH 主机名；下方 DoH 均直接使用 IP，基本不会用到
   default-nameserver:
     - 223.5.5.5
@@ -138,10 +131,18 @@ proxy-groups:
 
 # 规则匹配
 rules:
-  # 进程与内网直连
+  # 进程与内网直连（applications 仅桌面端生效，含代理内核/BT/下载器直连）
   - RULE-SET,applications,DIRECT
   - RULE-SET,private_domain,DIRECT
   - RULE-SET,private_ip,DIRECT,no-resolve
+
+  # 联网检测与系统 NTP 对时直连（避免节点失效/时间偏差导致断网提示与 TLS 死锁）
+  - DOMAIN-SUFFIX,msftconnecttest.com,DIRECT
+  - DOMAIN-SUFFIX,msftncsi.com,DIRECT
+  - DST-PORT,123,DIRECT
+
+  # 阻断 DoT/DoQ（如安卓私人 DNS），迫使其回退到被 TUN 劫持的 53 端口
+  - DST-PORT,853,REJECT
 
   # 阻断海外 QUIC，强制回退 TCP HTTP/2（放行国内直连 QUIC）
   - AND,((RULE-SET,cn!_domain),(DST-PORT,443),(NETWORK,UDP)),REJECT
