@@ -73,7 +73,6 @@ sniffer:
   sniff:
     HTTP:
       ports: [80, 8080-8880]
-      override-destination: true
     TLS:
       ports: [443, 8443]
   skip-domain:
@@ -85,41 +84,44 @@ dns:
   enable: true
   cache-algorithm: arc
   prefer-h3: false
-  listen: 127.0.0.1:1053
   ipv6: false
   respect-rules: true
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
   fake-ip-filter-mode: blacklist
   fake-ip-filter:
-    - "*.lan"
-    - localhost.ptlogin2.qq.com
     - "rule-set:private_domain"
-    - "rule-set:cn_domain"
+    - localhost.ptlogin2.qq.com
     - "+.msftconnecttest.com"
     - "+.msftncsi.com"
     - "captive.apple.com"
     - "time.*.com"
     - "ntp.*.com"
+    - "+.pool.ntp.org"
     - "+.stun.*.*"
     - "+.stun.*.*.*"
   fake-ip-ttl: 1
+  # 仅用于解析 DoH 主机名；下方 DoH 均直接使用 IP，基本不会用到
   default-nameserver:
-    - tls://223.5.5.5:853
-    - tls://1.12.12.12:853
+    - 223.5.5.5
+    - 119.29.29.29
   proxy-server-nameserver:
-    - https://dns.alidns.com/dns-query
-    - https://doh.pub/dns-query
+    - https://223.5.5.5/dns-query
+    - https://1.12.12.12/dns-query
   direct-nameserver:
-    - https://dns.alidns.com/dns-query
-    - https://doh.pub/dns-query
+    - https://223.5.5.5/dns-query
+    - https://1.12.12.12/dns-query
   nameserver-policy:
-    "rule-set:private_domain,cn_domain,applecn_domain":
-      - https://dns.alidns.com/dns-query
-      - https://doh.pub/dns-query
+    # 局域网域名交给系统/DHCP 下发的 DNS，避免泄露给公共 DNS 且可解析路由器/NAS 主机名
+    "rule-set:private_domain":
+      - system
+    # 联网检测/NTP 走国内直连 DNS，节点失效时不影响系统联网检测与对时
+    "+.msftconnecttest.com,+.msftncsi.com,captive.apple.com,time.*.com,ntp.*.com,+.pool.ntp.org":
+      - "https://223.5.5.5/dns-query#DIRECT"
+      - "https://1.12.12.12/dns-query#DIRECT"
   nameserver:
-    - "https://1.1.1.1/dns-query#⚡ 自动选择"
-    - "https://8.8.8.8/dns-query#⚡ 自动选择"
+    - "https://1.1.1.1/dns-query#🌐 节点选择"
+    - "https://8.8.8.8/dns-query#🌐 节点选择"
 
 # 节点信息
 proxies: []
@@ -129,8 +131,8 @@ proxy-groups:
   - {name: 🌐 节点选择, type: select, proxies: [⚡ 自动选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
   - {name: ⚡ 自动选择, type: url-test, proxies: [☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$', url: 'https://cp.cloudflare.com/generate_204', expected-status: 204, tolerance: 80, interval: 300}
   - {name: ☁️ CF_US, type: url-test, include-all: true, filter: '(?i)^us_.+_\d+$', url: 'https://cp.cloudflare.com/generate_204', expected-status: 204, tolerance: 80, interval: 300}
-  - {name: 🧠 AI 服务, type: select, proxies: [🌐 节点选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
   - {name: 🔍 Google, type: select, proxies: [🌐 节点选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
+  - {name: 🧠 AI 服务, type: select, proxies: [🌐 节点选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
   - {name: ✈️ Telegram, type: select, proxies: [🌐 节点选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
   - {name: 🧭 漏网之鱼, type: select, proxies: [🌐 节点选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
 
@@ -146,16 +148,20 @@ rules:
   # - RULE-SET,reject_domain,REJECT
 
   # 域名分流
+  - RULE-SET,google_domain,🔍 Google
   - RULE-SET,applecn_domain,DIRECT
   - RULE-SET,ai_domain,🧠 AI 服务
-  - RULE-SET,google_domain,🔍 Google
   - RULE-SET,telegram_domain,✈️ Telegram
   - RULE-SET,cn!_domain,🌐 节点选择
   - RULE-SET,cn_domain,DIRECT
 
   # IP 兜底（均带 no-resolve，不触发本地解析）
+  - RULE-SET,google_ip,🔍 Google,no-resolve
   - RULE-SET,telegram_ip,✈️ Telegram,no-resolve
   - RULE-SET,cn_ip,DIRECT,no-resolve
+
+  # 兜底阻断其余 QUIC（未知域名 / 纯 IP），避免代理 UDP 性能问题
+  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
 
   # 最终兜底
   - MATCH,🧭 漏网之鱼
@@ -178,13 +184,14 @@ rule-providers:
   # MetaCubeX (mrs)
   # reject_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ads-all.mrs"}
   private_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/private.mrs"}
+  google_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/google.mrs"}
   applecn_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/apple@cn.mrs"}
   ai_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.mrs"}
-  google_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/google.mrs"}
   telegram_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/telegram.mrs"}
   cn!_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/geolocation-!cn.mrs"}
   cn_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.mrs"}
 
   private_ip: {<<: *mrs-ip, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/private.mrs"}
+  google_ip: {<<: *mrs-ip, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/google.mrs"}
   telegram_ip: {<<: *mrs-ip, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/telegram.mrs"}
   cn_ip: {<<: *mrs-ip, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs"}
