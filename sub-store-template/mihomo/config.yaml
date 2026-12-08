@@ -122,12 +122,14 @@ proxies: []
 # 出站策略
 proxy-groups:
   - {name: 🌐 节点选择, type: select, proxies: [⚡ 自动选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
-  - {name: ⚡ 自动选择, type: url-test, proxies: [☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$', url: 'https://cp.cloudflare.com/generate_204', expected-status: 204, tolerance: 80, interval: 300}
-  - {name: ☁️ CF_US, type: url-test, include-all: true, filter: '(?i)^us_.+_\d+$', url: 'https://cp.cloudflare.com/generate_204', expected-status: 204, tolerance: 80, interval: 300}
+  - {name: ⚡ 自动选择, type: url-test, proxies: [⚡ CF_US 自动], include-all: true, exclude-filter: '(?i)^us_.+_\d+$', url: 'https://cp.cloudflare.com/generate_204', expected-status: 204, tolerance: 80, interval: 300}
+  - {name: ☁️ CF_US, type: select, proxies: [⚡ CF_US 自动, 🎯 CF_US 手动]}
   - {name: 🔍 Google, type: select, proxies: [🌐 节点选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
   - {name: 🧠 AI 服务, type: select, proxies: [🌐 节点选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
   - {name: ✈️ Telegram, type: select, proxies: [🌐 节点选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
-  - {name: 🧭 漏网之鱼, type: select, proxies: [🌐 节点选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
+  - {name: ⚡ CF_US 自动, type: url-test, include-all: true, filter: '(?i)^us_.+_\d+$', url: 'https://cp.cloudflare.com/generate_204', expected-status: 204, tolerance: 80, interval: 300}
+  - {name: 🎯 CF_US 手动, type: select, include-all: true, filter: '(?i)^us_.+_\d+$'}
+  - {name: 🐟 漏网之鱼, type: select, proxies: [🌐 节点选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
 
 # 规则匹配
 rules:
@@ -165,7 +167,7 @@ rules:
   - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
 
   # 最终兜底
-  - MATCH,🧭 漏网之鱼
+  - MATCH,🐟 漏网之鱼
 
 # 规则集
 rule-anchor:
