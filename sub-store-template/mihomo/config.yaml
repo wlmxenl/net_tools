@@ -1,0 +1,200 @@
+# 机场订阅
+proxy-providers:
+  # Airport1:
+  #   url: "机场订阅"
+  #   path: ./proxy_providers/机场订阅.yaml
+  #   type: http
+  #   interval: 86400
+  #   health-check:
+  #     enable: true
+  #     url: https://www.gstatic.com/generate_204
+  #     interval: 300
+  #   proxy: DIRECT
+
+
+
+# https://wiki.metacubex.one/config/general/
+# https://github.com/MetaCubeX/mihomo/blob/Meta/docs/config.yaml
+# https://wiki.metacubex.one/example/conf/#__tabbed_3_1
+# 全局配置
+
+log-level: info # 日志等级 silent/error/warning/info/debug
+mode: rule
+# port: 7890 # HTTP(S) 代理服务器端口
+# socks-port: 7891 # SOCKS5 代理端口
+mixed-port: 20808 # HTTP(S) 和 SOCKS 代理混合端口
+# redir-port: 7892 # 透明代理端口，用于 Linux 和 MacOS
+# tproxy-port: 7893 # Transparent proxy server port for Linux (TProxy TCP and TProxy UDP)
+allow-lan: false # 不允许局域网连接
+# bind-address: "*" # 绑定 IP 地址，仅作用于 allow-lan 为 true，'*'表示所有地址
+ipv6: true
+
+unified-delay: true # 去除握手等额外延迟
+tcp-concurrent: true # 同时对所有ip进行连接，返回延迟最低的地址
+
+#keep-alive-idle: 600
+#keep-alive-interval: 15
+#disable-keep-alive: false
+
+profile:
+  store-selected: true  # 存储 select 选择记录
+  store-fake-ip: true # 持久化 fake-ip
+
+# 控制面板
+#external-controller: 0.0.0.0:9090
+#secret: ""
+#external-ui: "/etc/mihomo/run/ui"
+#external-ui-name: zashboard
+#external-ui-url: "https://github.com/Zephyruso/zashboard/archive/refs/heads/gh-pages.zip"
+
+# Tun 配置（桌面端/内核直接生效；ClashMetaForAndroid 由客户端 VPN 接管）
+tun:
+  enable: true
+  stack: mixed
+  auto-route: true
+  auto-detect-interface: true
+  strict-route: true
+  dns-hijack:
+    - "any:53"
+
+# 域名嗅探
+sniffer:
+  enable: true
+  force-dns-mapping: true
+  parse-pure-ip: true
+  override-destination: true
+  sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+    TLS:
+      ports: [443, 8443]
+    QUIC:
+      ports: [443, 8443]
+  skip-domain:
+    - "Mijia Cloud"
+    - "+.push.apple.com"
+
+# DNS模块
+dns:
+  enable: true
+  cache-algorithm: arc
+  ipv6: true
+  respect-rules: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-range6: 2001:2::/64
+  fake-ip-filter:
+    - "rule-set:private_domain"
+    - localhost.ptlogin2.qq.com
+    - "+.msftconnecttest.com"
+    - "+.msftncsi.com"
+    - "captive.apple.com"
+    - "time.*.com"
+    - "ntp.*.com"
+    - "+.pool.ntp.org"
+    - "+.stun.*.*"
+    - "+.stun.*.*.*"
+  # 仅用于解析 DoH 主机名；下方 DoH 均直接使用 IP，基本不会用到
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  proxy-server-nameserver:
+    - https://223.5.5.5/dns-query
+    - https://1.12.12.12/dns-query
+  direct-nameserver:
+    - https://223.5.5.5/dns-query
+    - https://1.12.12.12/dns-query
+  nameserver-policy:
+    # 局域网域名交给系统/DHCP 下发的 DNS，避免泄露给公共 DNS 且可解析路由器/NAS 主机名
+    "rule-set:private_domain":
+      - system
+    # 联网检测/NTP 走国内直连 DNS，节点失效时不影响系统联网检测与对时
+    "+.msftconnecttest.com,+.msftncsi.com,captive.apple.com,time.*.com,ntp.*.com,+.pool.ntp.org":
+      - "https://223.5.5.5/dns-query#DIRECT"
+      - "https://1.12.12.12/dns-query#DIRECT"
+  nameserver:
+    - "https://1.1.1.1/dns-query#🌐 节点选择"
+    - "https://8.8.8.8/dns-query#🌐 节点选择"
+
+# 节点信息
+proxies: []
+
+# 出站策略
+proxy-groups:
+  - {name: 🌐 节点选择, type: select, proxies: [⚡ 自动选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
+  - {name: ⚡ 自动选择, type: url-test, proxies: [⚡ CF_US 自动], include-all: true, exclude-filter: '(?i)^us_.+_\d+$', url: 'https://cp.cloudflare.com/generate_204', expected-status: 204, tolerance: 80, interval: 300}
+  - {name: ☁️ CF_US, type: select, proxies: [⚡ CF_US 自动, 🎯 CF_US 手动]}
+  - {name: 🔍 Google, type: select, proxies: [🌐 节点选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
+  - {name: 🧠 AI 服务, type: select, proxies: [🌐 节点选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
+  - {name: ✈️ Telegram, type: select, proxies: [🌐 节点选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
+  - {name: ⚡ CF_US 自动, type: url-test, include-all: true, filter: '(?i)^us_.+_\d+$', url: 'https://cp.cloudflare.com/generate_204', expected-status: 204, tolerance: 80, interval: 300}
+  - {name: 🎯 CF_US 手动, type: select, include-all: true, filter: '(?i)^us_.+_\d+$'}
+  - {name: 🐟 漏网之鱼, type: select, proxies: [🌐 节点选择, ☁️ CF_US], include-all: true, exclude-filter: '(?i)^us_.+_\d+$'}
+
+# 规则匹配
+rules:
+  # 进程与内网直连（applications 仅桌面端生效，含代理内核/BT/下载器直连）
+  - RULE-SET,applications,DIRECT
+  - RULE-SET,private_domain,DIRECT
+  - RULE-SET,private_ip,DIRECT,no-resolve
+
+  # 联网检测与系统 NTP 对时直连（避免节点失效/时间偏差导致断网提示与 TLS 死锁）
+  - DOMAIN-SUFFIX,msftconnecttest.com,DIRECT
+  - DOMAIN-SUFFIX,msftncsi.com,DIRECT
+  - DST-PORT,123,DIRECT
+
+  # 阻断 DoT/DoQ（如安卓私人 DNS），迫使其回退到被 TUN 劫持的 53 端口
+  - DST-PORT,853,REJECT
+
+  # 阻断海外 QUIC，强制回退 TCP HTTP/2（放行国内直连 QUIC）
+  - AND,((RULE-SET,cn!_domain),(DST-PORT,443),(NETWORK,UDP)),REJECT
+  # - RULE-SET,reject_domain,REJECT
+
+  # 域名分流
+  - RULE-SET,google_domain,🔍 Google
+  - RULE-SET,applecn_domain,DIRECT
+  - RULE-SET,ai_domain,🧠 AI 服务
+  - RULE-SET,telegram_domain,✈️ Telegram
+  - RULE-SET,cn!_domain,🌐 节点选择
+  - RULE-SET,cn_domain,DIRECT
+
+  # IP 兜底（均带 no-resolve，不触发本地解析）
+  - RULE-SET,google_ip,🔍 Google,no-resolve
+  - RULE-SET,telegram_ip,✈️ Telegram,no-resolve
+  - RULE-SET,cn_ip,DIRECT,no-resolve
+
+  # 兜底阻断其余 QUIC（未知域名 / 纯 IP），避免代理 UDP 性能问题
+  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+
+  # 最终兜底
+  - MATCH,🐟 漏网之鱼
+
+# 规则集
+rule-anchor:
+  http-rule: &http-rule {type: http, interval: 86400}
+
+  # YAML 规则集（仅用于 Loyalsoldier 进程类规则）
+  yaml-class: &yaml-class {<<: *http-rule, behavior: classical, format: yaml}
+
+  # MRS 规则集（MetaCubeX）
+  mrs-domain: &mrs-domain {<<: *http-rule, behavior: domain, format: mrs}
+  mrs-ip: &mrs-ip {<<: *http-rule, behavior: ipcidr, format: mrs}
+
+rule-providers:
+  # Loyalsoldier (yaml)
+  applications: {<<: *yaml-class, url: "https://testingcf.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/applications.txt"}
+
+  # MetaCubeX (mrs)
+  # reject_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ads-all.mrs"}
+  private_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/private.mrs"}
+  google_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/google.mrs"}
+  applecn_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/apple@cn.mrs"}
+  ai_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.mrs"}
+  telegram_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/telegram.mrs"}
+  cn!_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/geolocation-!cn.mrs"}
+  cn_domain: {<<: *mrs-domain, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.mrs"}
+
+  private_ip: {<<: *mrs-ip, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/private.mrs"}
+  google_ip: {<<: *mrs-ip, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/google.mrs"}
+  telegram_ip: {<<: *mrs-ip, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/telegram.mrs"}
+  cn_ip: {<<: *mrs-ip, url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs"}
