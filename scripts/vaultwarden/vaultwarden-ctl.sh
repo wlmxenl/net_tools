@@ -73,13 +73,45 @@ install_cli_shortcut() {
   fi
 
   tmp_cli="$(new_work_dir)/${CLI_NAME}"
-  if curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 -o "$tmp_cli" "$SCRIPT_URL" 2>/dev/null \
+  if curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 -o "$tmp_cli" "${SCRIPT_URL}?t=$(date +%s)" 2>/dev/null \
     && [[ -s "$tmp_cli" ]] \
     && bash -n "$tmp_cli" >/dev/null 2>&1; then
     install -m 0755 -o root -g root "$tmp_cli" "$CLI_PATH"
   else
     log_warn "未能自动写入全局命令 ${CLI_PATH}（不影响服务运行），可手动将脚本复制至该路径"
   fi
+}
+
+do_self_update() {
+  local from_menu="${1:-0}" tmp_cli=""
+  ensure_deps
+  mkdir -p "$(dirname "$CLI_PATH")"
+  tmp_cli="$(new_work_dir)/${CLI_NAME}"
+
+  log_info "正在从远程仓库拉取最新管理脚本..."
+  curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 -o "$tmp_cli" "${SCRIPT_URL}?t=$(date +%s)" \
+    || die "下载最新管理脚本失败，请检查网络连接"
+  [[ -s "$tmp_cli" ]] || die "下载的脚本文件为空"
+  head -n 1 "$tmp_cli" | grep -q '^#!/usr/bin/env bash' \
+    || die "下载的脚本格式异常（缺少 bash shebang）"
+  bash -n "$tmp_cli" >/dev/null 2>&1 \
+    || die "下载的脚本语法校验失败"
+
+  if [[ -f "$CLI_PATH" ]] && cmp -s "$tmp_cli" "$CLI_PATH"; then
+    chmod 0755 "$CLI_PATH"
+    log_ok "全局管理脚本已是最新版本: ${CLI_PATH}"
+    return 0
+  fi
+
+  install -m 0755 -o root -g root "$tmp_cli" "$CLI_PATH"
+  log_ok "全局管理脚本已同步至最新版本: ${CLI_PATH}"
+
+  if [[ "$from_menu" == "1" ]]; then
+    cleanup_tmp
+    log_info "正在重新加载新版菜单..."
+    exec "$CLI_PATH"
+  fi
+  exit 0
 }
 
 # ---------------- 基础检查 ----------------
@@ -784,10 +816,11 @@ show_menu() {
     echo "  5) 查看状态"
     echo "  6) 查看实时日志 (Ctrl+C 退出)"
     echo "  7) 卸载 Vaultwarden"
+    echo "  8) 更新管理脚本 (${CLI_NAME})"
     echo "  0) 退出"
     echo "=========================================="
     local opt
-    read -r -p "请选择操作 [0-7]: " opt || break
+    read -r -p "请选择操作 [0-8]: " opt || break
     case "$opt" in
       1) do_install ;;
       2) do_upgrade ;;
@@ -796,6 +829,7 @@ show_menu() {
       5) do_status ;;
       6) journalctl -u "$SERVICE_NAME" -f --no-pager || true ;;
       7) do_uninstall ;;
+      8) do_self_update 1 ;;
       0) exit 0 ;;
       *) log_warn "无效选项: ${opt}" ;;
     esac
@@ -812,9 +846,10 @@ main() {
     backup)    do_backup ;;
     restore)   do_restore ;;
     status)    do_status ;;
-    uninstall) do_uninstall ;;
+    uninstall)                 do_uninstall ;;
+    self-update|update-script) do_self_update ;;
     *)
-      echo "用法: $0 [install|upgrade|backup|restore|status|uninstall]"
+      echo "用法: $0 [install|upgrade|backup|restore|status|uninstall|self-update]"
       exit 1
       ;;
   esac

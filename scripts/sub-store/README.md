@@ -42,13 +42,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/wlmxenl/net_tools/main/scrip
 
 | 子命令 | 说明 |
 | --- | --- |
-| （无参数） | 进入循环交互菜单（1 安装 / 2 检测版本 / 3 升级 / 4 备份 / 5 恢复 / 6 实时日志 / 7 卸载 / 0 退出） |
+| （无参数） | 进入循环交互菜单（1 安装 / 2 检测版本 / 3 升级 / 4 备份 / 5 恢复 / 6 实时日志 / 7 卸载 / 8 更新脚本 / 0 退出） |
 | `install [选项]` | 安装 Sub-Store（前端默认 `127.0.0.1:3000`，后端默认 `127.0.0.1:3001`，API 路径缺省随机生成），成功后自动注册 `/usr/local/bin/sub-store-ctl` |
 | `check`、`version` | 检测本地前后端版本与 GitHub 最新版本，不执行升级 |
 | `upgrade [--force]` | 升级前后端到最新版（别名 `update`）；升级前自动检查 Node.js 并停服备份，启动失败自动回滚 |
 | `backup` | 停服做一致性备份（打包 `data/` 与 `sub-store.env`），完成后自动重启服务并清理过期备份 |
 | `restore [FILE\|--latest] [-y\|--yes]` | 从备份归档恢复 `data/` 与 `sub-store.env`；不传文件参数时交互选择 |
 | `uninstall [-y\|--yes]` | 自动备份现有数据后彻底卸载（删除服务、`/opt/sub-store`、`/usr/local/bin/sub-store-ctl`、临时文件与 `sub-store` 用户及同名组），保留 `/root/backups/sub-store` 与系统 Node.js |
+| `self-update` | 从 GitHub 拉取最新脚本并通过语法校验后同步至 `/usr/local/bin/sub-store-ctl`（别名 `update-script`） |
 | `-h`、`--help`、`help` | 显示用法 |
 
 ## 常用示例
@@ -73,6 +74,9 @@ bash sub-store-ctl.sh backup
 bash sub-store-ctl.sh restore --latest -y
 bash sub-store-ctl.sh restore /root/backups/sub-store/sub-store-backup-v2.46.2-20250101-030000.tar.gz -y
 bash sub-store-ctl.sh restore sub-store-backup-v2.46.2-20250101-030000.tar.gz -y   # 自动按文件名在备份目录查找
+
+# 同步最新管理脚本
+sub-store-ctl self-update
 
 # 卸载（非交互）
 bash sub-store-ctl.sh uninstall -y

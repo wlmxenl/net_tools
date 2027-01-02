@@ -34,18 +34,19 @@ bash <(curl -fsSL https://raw.githubusercontent.com/wlmxenl/net_tools/main/scrip
 ## 子命令
 
 ```text
-用法：bash vaultwarden-ctl.sh [install|upgrade|backup|restore|status|uninstall]
+用法：bash vaultwarden-ctl.sh [install|upgrade|backup|restore|status|uninstall|self-update]
 ```
 
 | 子命令 | 说明 |
 | --- | --- |
-| （无参数） | 进入循环交互菜单（1 安装 / 2 升级 / 3 备份 / 4 恢复 / 5 状态 / 6 实时日志 / 7 卸载 / 0 退出） |
+| （无参数） | 进入循环交互菜单（1 安装 / 2 升级 / 3 备份 / 4 恢复 / 5 状态 / 6 实时日志 / 7 卸载 / 8 更新脚本 / 0 退出） |
 | `install` | 安装最新版；交互输入访问域名、监听地址（默认 `127.0.0.1`，可选 `0.0.0.0`）与监听端口（默认 `8000`），成功后自动注册 `/usr/local/bin/vaultwarden-ctl` |
 | `upgrade` | 升级到最新版；已是最新时会询问是否强制重新拉取覆盖，升级前自动备份 |
 | `backup` | 暂停服务执行冷备份，通过 `sqlite3 .backup` 导出数据库并打包 `config.json`、`attachments`、`sends`、`rsa_key*` 与 `vaultwarden.env`，完成后自动重启服务 |
 | `restore` | 交互选择本地备份或输入路径，校验 `db.sqlite3` 完整性后恢复 |
 | `status` | 查看运行状态、版本、内存占用、域名、监听端口、数据大小与备份数量 |
 | `uninstall` | 交互确认（输入 `UNINSTALL`）后自动执行卸载前备份，再彻底删除服务、`/opt/vaultwarden`、`/usr/local/bin/vaultwarden-ctl`、临时目录及 `vaultwarden` 用户与同名组，保留 `/root/backups/vaultwarden` |
+| `self-update` | 从 GitHub 拉取最新脚本并通过语法校验后同步至 `/usr/local/bin/vaultwarden-ctl`（别名 `update-script`） |
 
 ## 常用示例
 
@@ -60,6 +61,9 @@ bash vaultwarden-ctl.sh install
 vaultwarden-ctl upgrade
 vaultwarden-ctl backup
 vaultwarden-ctl status
+
+# 同步最新管理脚本
+vaultwarden-ctl self-update
 
 # 恢复 / 卸载（交互操作）
 bash vaultwarden-ctl.sh restore
