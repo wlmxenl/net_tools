@@ -47,6 +47,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/wlmxenl/net_tools/main/scrip
 | `upgrade [--force]` | 升级到最新版（别名 `update`）；升级前自动检查 Node.js 并停服备份，若检测到旧版双端口配置未加固会引导迁移或自动加固，启动失败自动回滚 |
 | `backup` | 停服做一致性备份（打包 `data/` 与 `sub-store.env`），完成后自动重启服务并清理过期备份 |
 | `restore [FILE\|--latest] [-y\|--yes]` | 从备份归档恢复 `data/` 与 `sub-store.env`；不传文件参数时交互选择 |
+| `frontend enable [--cors ORIGINS]` | 启用本地前端托管并写入 `SUB_STORE_CORS_ALLOWED_ORIGINS`（自动合并官方默认域名） |
+| `frontend disable` | 关闭本地前端托管并切回纯后端模式（仅单端口合并模式可用） |
 | `uninstall [-y\|--yes]` | 自动备份现有数据后彻底卸载（删除服务、`/opt/sub-store`、`/usr/local/bin/sub-store-ctl`、临时文件与 `sub-store` 用户及同名组），保留 `/root/backups/sub-store` 与系统 Node.js |
 | `self-update` | 从 GitHub 拉取最新脚本并通过语法校验后同步至 `/usr/local/bin/sub-store-ctl`（别名 `update-script`） |
 | `-h`、`--help`、`help` | 显示用法 |
@@ -63,8 +65,12 @@ bash sub-store-ctl.sh install
 # 通过参数直接安装（默认纯后端模式，根路径 / 返回 404）
 bash sub-store-ctl.sh install --addr 127.0.0.1 --port 3001 --api-path /mySecretPath
 
-# 启用本地前端托管安装（单端口合并模式）
-bash sub-store-ctl.sh install --addr 127.0.0.1 --port 3001 --api-path /mySecretPath --with-frontend
+# 启用本地前端托管安装（单端口合并模式，需放行反代域名 CORS）
+bash sub-store-ctl.sh install --addr 127.0.0.1 --port 3001 --api-path /mySecretPath --with-frontend --cors https://sub.example.com
+
+# 已安装后开关本地前端
+sub-store-ctl frontend enable --cors https://sub.example.com
+sub-store-ctl frontend disable
 
 # 检测版本 / 升级（安装完成后可直接用全局命令 sub-store-ctl）
 sub-store-ctl check
@@ -109,7 +115,11 @@ bash sub-store-ctl.sh uninstall -y
 - **为什么默认使用单端口合并 + 纯后端模式**：启用 `SUB_STORE_BACKEND_MERGE=true` 且不设置 `SUB_STORE_FRONTEND_PATH` 时，根路径 `/`、未带密钥路径的 `/api/*` 与 `/download/*`、以及无有效令牌的 `/share/*` **全部返回 `404`**，从服务端杜绝直接访问域名即打开面板或读取数据的风险。
 - **官方在线前端管理入口**：安装完成后，使用官方前端连接你的反代域名（默认 CORS 白名单已放行 `https://sub.xream.eu.org`）：
   `https://sub.xream.eu.org/?api=https://域名/<API路径>`
-- **启用本地前端托管时的注意事项**：若使用 `--with-frontend`，根路径 `/` 会返回前端页面，且打开带 `?api=` 的链接后浏览器会将后端地址缓存在 `localStorage.hostAPI`，后续直接访问域名会自动加载数据。此时无密钥路径的 `/api/*`、`/download/*` 与无令牌的 `/share/*` 仍会被拦截返回 `404`。
+- **启用本地前端托管时的 CORS 必填要求与注意事项**：
+  - 在单端口合并模式（`SUB_STORE_BACKEND_MERGE=true`）下，Vite 构建的 `<script type="module" crossorigin>` 与 `<link rel="stylesheet" crossorigin>` 即使同源也会发送 `Origin` 请求头，且后端 `POST/PUT/DELETE` 接口也会校验 `Origin`。
+  - Sub-Store 默认 `SUB_STORE_CORS_ALLOWED_ORIGINS` **只包含官方域名**（`https://sub-store.vercel.app`、`http://substore.stash`、`https://substore.stash`、`https://sub.xream.eu.org`）。若通过自定义域名反代访问本地前端而未把该域名加入 `SUB_STORE_CORS_ALLOWED_ORIGINS`，会出现**直接访问 `/<API路径>` 能看到 JSON，但访问 `/?api=...` 前端空白或打不开**（静态 JS/CSS 返回 `403 CORS origin not allowed`）。
+  - 使用 `--with-frontend --cors https://你的域名` 或 `sub-store-ctl frontend enable --cors https://你的域名` 可自动放行（后者会自动保留官方默认域名）。
+  - 根路径 `/` 会返回前端页面，打开带 `?api=` 链接后浏览器会将后端地址缓存在 `localStorage.hostAPI`；无密钥路径的 `/api/*`、`/download/*` 与无令牌的 `/share/*` 仍返回 `404`。
 - **环境变量真值坑位**：Sub-Store 对 `SUB_STORE_BACKEND_MERGE`、`SUB_STORE_BACKEND_PREFIX`、`SUB_STORE_FRONTEND_PATH` 按 JavaScript 非空字符串判断启用，如需禁用必须注释或删除对应行，**切勿写成 `false` 或 `0`**。
 
 Nginx 反向代理示例：
