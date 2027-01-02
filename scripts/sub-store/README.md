@@ -23,7 +23,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/wlmxenl/net_tools/main/scrip
 | --- | --- |
 | 安装目录 | `/opt/sub-store` |
 | 后端程序 | `/opt/sub-store/sub-store.bundle.js` |
-| 前端静态文件 | `/opt/sub-store/frontend`（默认托管；可用 `--no-frontend` 或 `frontend disable` 禁用） |
+| 前端静态文件 | `/opt/sub-store/frontend` |
 | 数据目录 | `/opt/sub-store/data` |
 | 环境配置 | `/opt/sub-store/sub-store.env` |
 | 版本记录 | `/opt/sub-store/.version` |
@@ -42,13 +42,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/wlmxenl/net_tools/main/scrip
 | 子命令 | 说明 |
 | --- | --- |
 | （无参数） | 进入循环交互菜单（1 安装 / 2 检测版本 / 3 升级 / 4 备份 / 5 恢复 / 6 实时日志 / 7 卸载 / 8 更新脚本 / 0 退出） |
-| `install [选项]` | 安装 Sub-Store（单端口合并模式，默认 `127.0.0.1:3001`，默认托管本地前端，API 路径缺省随机生成），成功后自动注册 `/usr/local/bin/sub-store-ctl` |
+| `install` | 交互安装 Sub-Store（单端口合并模式，默认 `127.0.0.1:3001`，托管本地前端，API 路径缺省随机生成），成功后自动注册 `/usr/local/bin/sub-store-ctl` |
 | `check`、`version` | 检测本地组件版本、运行模式、安全状态与 GitHub 最新版本，不执行升级 |
 | `upgrade [--force]` | 升级到最新版（别名 `update`）；升级前自动检查 Node.js 并停服备份，若检测到旧版双端口配置未加固会引导迁移或自动加固，启动失败自动回滚 |
 | `backup` | 停服做一致性备份（打包 `data/` 与 `sub-store.env`），完成后自动重启服务并清理过期备份 |
 | `restore [FILE\|--latest] [-y\|--yes]` | 从备份归档恢复 `data/` 与 `sub-store.env`；不传文件参数时交互选择 |
-| `frontend enable [--cors ORIGINS]` | 启用本地前端托管并写入 `SUB_STORE_CORS_ALLOWED_ORIGINS`（自动合并官方默认域名） |
-| `frontend disable` | 关闭本地前端托管并切回纯后端模式（仅单端口合并模式可用） |
 | `uninstall [-y\|--yes]` | 自动备份现有数据后彻底卸载（删除服务、`/opt/sub-store`、`/usr/local/bin/sub-store-ctl`、临时文件与 `sub-store` 用户及同名组），保留 `/root/backups/sub-store` 与系统 Node.js |
 | `self-update` | 从 GitHub 拉取最新脚本并通过语法校验后同步至 `/usr/local/bin/sub-store-ctl`（别名 `update-script`） |
 | `-h`、`--help`、`help` | 显示用法 |
@@ -59,18 +57,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/wlmxenl/net_tools/main/scrip
 # 交互菜单
 bash sub-store-ctl.sh
 
-# 安装（交互输入监听地址、端口、API 路径、是否托管本地前端与 CORS 域名）
+# 安装（交互输入监听地址、端口、API 路径与前端访问域名）
 bash sub-store-ctl.sh install
-
-# 通过参数直接安装（默认托管本地前端，需放行反代域名 CORS）
-bash sub-store-ctl.sh install --addr 127.0.0.1 --port 3001 --api-path /mySecretPath --cors https://sub.example.com
-
-# 禁用本地前端托管安装（纯后端模式，根路径 / 返回 404）
-bash sub-store-ctl.sh install --addr 127.0.0.1 --port 3001 --api-path /mySecretPath --no-frontend
-
-# 已安装后开关本地前端
-sub-store-ctl frontend enable --cors https://sub.example.com
-sub-store-ctl frontend disable
 
 # 检测版本 / 升级（安装完成后可直接用全局命令 sub-store-ctl）
 sub-store-ctl check
@@ -94,31 +82,17 @@ bash sub-store-ctl.sh uninstall -y
 
 | 名称 | 作用 | 默认值 |
 | --- | --- | --- |
-| `--addr ADDR` | 安装时指定监听地址（`127.0.0.1` 或 `0.0.0.0`） | `127.0.0.1` |
-| `--port PORT` | 安装时指定监听端口（单端口合并模式，范围 `1024-65535`） | `3001` |
-| `--api-path PATH` | 安装时指定后端 API 密钥路径（仅允许 `/[A-Za-z0-9._-]+`，禁用 `/share`、`/api`、`/download`） | 随机生成 |
-| `--with-frontend` | 启用本地前端静态文件托管（单端口合并模式） | 开启 |
-| `--no-frontend` | 禁用本地前端托管（纯后端模式，根路径 `/` 返回 `404`） | 关闭 |
-| `--cors ORIGINS` | 自定义 `SUB_STORE_CORS_ALLOWED_ORIGINS`（逗号分隔） | Sub-Store 默认值 |
-| `LISTEN_ADDR` / `SUB_STORE_ADDR` | 同 `--addr`，未传 `--addr` 时生效 | `127.0.0.1` |
-| `SUB_STORE_PORT` | 同 `--port`，未传 `--port` 时生效 | `3001` |
-| `SUB_STORE_API_PATH` | 同 `--api-path`，未传 `--api-path` 时生效 | 随机生成 |
-| `SUB_STORE_WITH_FRONTEND` | 是否启用本地前端（`1/0` 或 `true/false`），未传 `--with-frontend`/`--no-frontend` 时生效 | `1` |
-| `SUB_STORE_CORS_ALLOWED_ORIGINS` | 同 `--cors`，未传 `--cors` 时生效 | Sub-Store 默认值 |
 | `BACKUP_KEEP_COUNT` | 备份保留份数 | `7` |
 | `-y`、`--yes` | 跳过 `restore` / `uninstall` 的交互确认，用于非交互场景 | 关闭 |
 
-> `--api-port` 与 `SUB_STORE_API_PORT` 已废弃。脚本现统一采用单端口合并模式（`SUB_STORE_BACKEND_MERGE=true`），避免出现未受密钥路径保护的独立后端端口。
-
 ## 安全与反向代理
 
-- **默认单端口合并 + 本地前端托管模式与 CORS 必填要求**：
-  - 脚本默认启用 `SUB_STORE_BACKEND_MERGE=true` 与 `SUB_STORE_FRONTEND_PATH=/opt/sub-store/frontend`：访问根域名 `/` 展示前端界面，未带密钥路径的 `/api/*` 与 `/download/*`、无有效令牌的 `/share/*` **全部返回 `404`**。
+- **单端口合并 + 本地前端托管模式与 CORS 必填要求**：
+  - 脚本固定启用 `SUB_STORE_BACKEND_MERGE=true` 与 `SUB_STORE_FRONTEND_PATH=/opt/sub-store/frontend`：访问根域名 `/` 展示前端界面，未带密钥路径的 `/api/*` 与 `/download/*`、无有效令牌的 `/share/*` **全部返回 `404`**。
   - 在单端口合并模式下，Vite 构建的 `<script type="module" crossorigin>` 与 `<link rel="stylesheet" crossorigin>` 即使同源也会发送 `Origin` 请求头，且后端 `POST/PUT/DELETE` 接口也会校验 `Origin`。
   - Sub-Store 默认 `SUB_STORE_CORS_ALLOWED_ORIGINS` **只包含官方域名**（`https://sub-store.vercel.app`、`http://substore.stash`、`https://substore.stash`、`https://sub.xream.eu.org`）。若通过自定义域名反代访问本地前端而未把该域名加入 `SUB_STORE_CORS_ALLOWED_ORIGINS`，会出现**直接访问 `/<API路径>` 能看到 JSON，但访问 `/?api=...` 前端空白或打不开**（静态 JS/CSS 返回 `403 CORS origin not allowed`）。
-  - 安装时按提示输入域名或传入 `--cors https://你的域名`（或已安装后运行 `sub-store-ctl frontend enable --cors https://你的域名`）即可自动放行并保留官方默认域名。
+  - 安装时按提示输入域名即可自动写入并保留官方默认域名；如需事后修改，直接编辑 `/opt/sub-store/sub-store.env` 中的 `SUB_STORE_CORS_ALLOWED_ORIGINS` 后执行 `systemctl restart sub-store`。
   - 打开带 `?api=` 链接后浏览器会将后端地址缓存在 `localStorage.hostAPI`（无痕窗口直访域名只见空白前端，不会泄露数据）。
-- **可选纯后端模式（`--no-frontend` / `frontend disable`）**：关闭 `SUB_STORE_FRONTEND_PATH` 后，根路径 `/` 也会返回 `404`，可通过官方在线前端连接：`https://sub.xream.eu.org/?api=https://域名/<API路径>`。
 - **环境变量真值坑位**：Sub-Store 对 `SUB_STORE_BACKEND_MERGE`、`SUB_STORE_BACKEND_PREFIX`、`SUB_STORE_FRONTEND_PATH` 按 JavaScript 非空字符串判断启用，如需禁用必须注释或删除对应行，**切勿写成 `false` 或 `0`**。
 
 Nginx 反向代理示例：

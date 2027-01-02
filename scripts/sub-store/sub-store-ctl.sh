@@ -23,7 +23,6 @@ SCRIPT_URL="https://raw.githubusercontent.com/wlmxenl/net_tools/main/scripts/sub
 
 DEFAULT_ADDR="127.0.0.1"
 DEFAULT_PORT="3001"
-OFFICIAL_FRONTEND_URL="https://sub.xream.eu.org"
 DEFAULT_CORS_ORIGINS="https://sub.xream.eu.org,https://sub-store.vercel.app,http://substore.stash,https://substore.stash"
 
 BACKEND_REPO="sub-store-org/Sub-Store"
@@ -232,23 +231,10 @@ is_merge_mode() {
   has_env_flag "SUB_STORE_BACKEND_MERGE" "${1:-$ENV_FILE}"
 }
 
-has_frontend_enabled() {
-  has_env_flag "SUB_STORE_FRONTEND_PATH" "${1:-$ENV_FILE}"
-}
-
 is_legacy_insecure_env() {
   local env_file="${1:-$ENV_FILE}"
   ! has_env_flag "SUB_STORE_BACKEND_MERGE" "$env_file" \
     && ! has_env_flag "SUB_STORE_BACKEND_PREFIX" "$env_file"
-}
-
-parse_bool_flag() {
-  local val="${1:-}" name="${2:-选项}"
-  case "${val,,}" in
-    1|true|yes|y|on) echo "1" ;;
-    0|false|no|n|off) echo "0" ;;
-    *) die "无效的 ${name} 值: ${val}（支持 1/0 或 true/false）" ;;
-  esac
 }
 
 http_status() {
@@ -284,22 +270,6 @@ set_env_var() {
   fi
   chown root:"${APP_USER}" "$env_file"
   chmod 0640 "$env_file"
-}
-
-unset_env_var() {
-  local key="$1" env_file="${2:-$ENV_FILE}"
-  [[ -f "$env_file" ]] || return 0
-  if grep -qE "^[[:space:]]*${key}=" "$env_file"; then
-    local tmp_env
-    tmp_env="$(mktemp "${env_file}.XXXXXX")"
-    awk -v k="$key" '
-      $0 ~ "^[[:space:]]*" k "=" { print "# " $0; next }
-      { print }
-    ' "$env_file" > "$tmp_env"
-    mv "$tmp_env" "$env_file"
-    chown root:"${APP_USER}" "$env_file"
-    chmod 0640 "$env_file"
-  fi
 }
 
 normalize_cors_origins() {
@@ -370,7 +340,7 @@ wait_service_ready() {
     api_path="$(get_env_val "SUB_STORE_FRONTEND_BACKEND_PATH" "")"
     [[ "$host" == "0.0.0.0" || "$host" == "::" ]] && host="127.0.0.1"
     [[ "$api_path" == "/" ]] && api_path=""
-    has_frontend_enabled && fe_enabled=1
+    has_env_flag "SUB_STORE_FRONTEND_PATH" && fe_enabled=1
     api_probe_url="http://${host}:${port}${api_path}/api/utils/env"
 
     for (( i = 1; i <= 20; i++ )); do
@@ -484,7 +454,6 @@ normalize_api_path() {
 # ---------------- 版本获取与文件下载 ----------------
 
 fetch_latest_releases() {
-  local need_frontend="${1:-1}"
   ensure_deps
   local api_json="" effective_url=""
 
@@ -507,10 +476,6 @@ fetch_latest_releases() {
 
   LATEST_FRONTEND_TAG=""
   FRONTEND_URL=""
-  if (( need_frontend != 1 )); then
-    return 0
-  fi
-
   log_info "获取 Sub-Store 前端最新版本信息..."
   api_json="$(curl -fsSL --connect-timeout 10 --max-time 30 "https://api.github.com/repos/${FRONTEND_REPO}/releases/latest" 2>/dev/null || true)"
   if [[ -n "$api_json" ]]; then
@@ -586,9 +551,8 @@ write_env_file() {
   local addr="${1:-$DEFAULT_ADDR}"
   local port="${2:-$DEFAULT_PORT}"
   local api_path="$3"
-  local with_frontend="${4:-1}"
-  local cors_origins="${5:-}"
-  local extra_lines="${6:-}"
+  local cors_origins="${4:-}"
+  local extra_lines="${5:-}"
 
   cat > "$ENV_FILE" <<EOF
 # Sub-Store 环境变量配置（backup / restore 会完整保留本文件及自定义项）
@@ -598,17 +562,13 @@ SUB_STORE_BACKEND_MERGE=true
 SUB_STORE_BACKEND_API_HOST=${addr}
 SUB_STORE_BACKEND_API_PORT=${port}
 SUB_STORE_FRONTEND_BACKEND_PATH=${api_path}
+SUB_STORE_FRONTEND_PATH=${FRONTEND_DIR}
 SUB_STORE_DATA_BASE_PATH=${DATA_DIR}
 EOF
-  if (( with_frontend == 1 )); then
-    printf 'SUB_STORE_FRONTEND_PATH=%s\n' "$FRONTEND_DIR" >> "$ENV_FILE"
-  else
-    printf '# SUB_STORE_FRONTEND_PATH=%s\n' "$FRONTEND_DIR" >> "$ENV_FILE"
-  fi
   if [[ -n "$cors_origins" ]]; then
     printf 'SUB_STORE_CORS_ALLOWED_ORIGINS=%s\n' "$cors_origins" >> "$ENV_FILE"
   else
-    printf '# SUB_STORE_CORS_ALLOWED_ORIGINS=%s,https://sub-store.vercel.app\n' "$OFFICIAL_FRONTEND_URL" >> "$ENV_FILE"
+    printf '# SUB_STORE_CORS_ALLOWED_ORIGINS=https://你的域名,%s\n' "$DEFAULT_CORS_ORIGINS" >> "$ENV_FILE"
   fi
   if [[ -n "$extra_lines" ]]; then
     printf '\n# 保留的自定义环境变量\n%s\n' "$extra_lines" >> "$ENV_FILE"
@@ -656,12 +616,6 @@ EOF
 # ---------------- 1. 安装 ----------------
 
 do_install() {
-  local cli_addr="${1:-${LISTEN_ADDR:-${SUB_STORE_ADDR:-}}}"
-  local cli_port="${2:-${SUB_STORE_PORT:-}}"
-  local cli_api_path="${3:-${SUB_STORE_API_PATH:-}}"
-  local cli_with_frontend="${4:-${SUB_STORE_WITH_FRONTEND:-}}"
-  local cli_cors="${5:-${SUB_STORE_CORS_ALLOWED_ORIGINS:-}}"
-
   if is_installed; then
     log_warn "检测到 Sub-Store 已安装在 ${INSTALL_DIR}（后端: $(get_local_version backend)，前端: $(get_local_version frontend)）。"
     log_warn "如需更新请使用 upgrade，如需重装请先执行 uninstall。"
@@ -672,11 +626,9 @@ do_install() {
   ensure_deps
   ensure_node
 
-  local addr="$cli_addr" port="$cli_port" api_path="$cli_api_path" with_frontend="" cors_origins="$cli_cors" addr_opt=""
+  local addr="$DEFAULT_ADDR" port="$DEFAULT_PORT" api_path="" cors_origins="" addr_opt=""
 
-  if [[ -n "$addr" ]]; then
-    validate_addr "$addr" || die "无效监听地址: ${addr}（仅支持 127.0.0.1 或 0.0.0.0）"
-  elif [[ -t 0 ]]; then
+  if [[ -t 0 ]]; then
     while true; do
       read -r -p "请选择监听地址 [1=本地 127.0.0.1 (默认/反代推荐), 2=公网 0.0.0.0]: " addr_opt || true
       case "${addr_opt:-1}" in
@@ -685,26 +637,14 @@ do_install() {
         *) log_warn "请输入 1 (127.0.0.1) 或 2 (0.0.0.0)" ;;
       esac
     done
-  else
-    addr="$DEFAULT_ADDR"
-  fi
 
-  if [[ -n "$port" ]]; then
-    validate_port "$port" || die "无效监听端口: ${port}（需为 1024-65535）"
-  elif [[ -t 0 ]]; then
     while true; do
       read -r -p "请输入监听端口（单端口合并模式）[默认 ${DEFAULT_PORT}]: " port || true
       port="${port:-$DEFAULT_PORT}"
       validate_port "$port" && break
       log_warn "请输入 1024-65535 之间的有效端口号"
     done
-  else
-    port="$DEFAULT_PORT"
-  fi
 
-  if [[ -n "$api_path" ]]; then
-    api_path="$(normalize_api_path "$api_path")"
-  elif [[ -t 0 ]]; then
     local raw_path=""
     read -r -p "请输入后端 API 密钥路径（直接回车自动生成随机路径）: " raw_path || true
     if [[ -n "${raw_path// /}" ]]; then
@@ -712,41 +652,20 @@ do_install() {
     else
       api_path="/$(openssl rand -hex 12)"
     fi
+
+    local raw_cors=""
+    read -r -p "请输入前端访问域名/Origin（如 https://sub.example.com，直接回车跳过）: " raw_cors || true
+    if [[ -n "${raw_cors// /}" ]]; then
+      cors_origins="$(merge_with_default_cors "$raw_cors")"
+    else
+      log_warn "未设置 SUB_STORE_CORS_ALLOWED_ORIGINS：合并模式下通过自定义域名反代访问本地前端会因同源 crossorigin 资源被拦截返回 403 CORS origin not allowed。"
+    fi
   else
     api_path="/$(openssl rand -hex 12)"
+    log_warn "非交互安装未设置 SUB_STORE_CORS_ALLOWED_ORIGINS：如通过自定义域名反代访问，请编辑 ${ENV_FILE} 添加域名并重启服务。"
   fi
 
-  if [[ -n "$cli_with_frontend" ]]; then
-    with_frontend="$(parse_bool_flag "$cli_with_frontend" "SUB_STORE_WITH_FRONTEND")"
-  elif [[ -t 0 ]]; then
-    local fe_ans=""
-    read -r -p "是否托管本地前端面板？[Y/n]（默认 Y=单端口合并托管本地前端；输入 n 则切为纯后端模式，根路径 / 返回 404）: " fe_ans || true
-    if [[ "${fe_ans,,}" == "n" || "${fe_ans,,}" == "no" ]]; then
-      with_frontend=0
-    else
-      with_frontend=1
-    fi
-  else
-    with_frontend=1
-  fi
-
-  if [[ -n "$cors_origins" ]]; then
-    cors_origins="$(normalize_cors_origins "$cors_origins")"
-  elif (( with_frontend == 1 )); then
-    if [[ -t 0 ]]; then
-      local raw_cors=""
-      read -r -p "请输入前端访问域名/Origin（如 https://sub.example.com，直接回车跳过）: " raw_cors || true
-      if [[ -n "${raw_cors// /}" ]]; then
-        cors_origins="$(merge_with_default_cors "$raw_cors")"
-      else
-        log_warn "未设置 SUB_STORE_CORS_ALLOWED_ORIGINS：合并模式下通过自定义域名反代访问本地前端会因同源 crossorigin 资源被拦截返回 403 CORS origin not allowed。"
-      fi
-    else
-      log_warn "未设置 SUB_STORE_CORS_ALLOWED_ORIGINS：合并模式下通过自定义域名反代访问本地前端会返回 403 CORS origin not allowed，请通过 --cors 或编辑 sub-store.env 添加域名。"
-    fi
-  fi
-
-  fetch_latest_releases "$with_frontend"
+  fetch_latest_releases
 
   if ! getent group "$APP_USER" >/dev/null 2>&1; then
     groupadd --system "$APP_USER"
@@ -762,14 +681,9 @@ do_install() {
   chown -R "${APP_USER}:${APP_USER}" "$DATA_DIR"
   chmod 0750 "$DATA_DIR"
 
-  if (( with_frontend == 1 )); then
-    download_artifacts "$BIN_PATH" "$FRONTEND_DIR"
-    save_local_version "$LATEST_BACKEND_TAG" "$LATEST_FRONTEND_TAG"
-  else
-    download_artifacts "$BIN_PATH"
-    save_local_version "$LATEST_BACKEND_TAG" "disabled"
-  fi
-  write_env_file "$addr" "$port" "$api_path" "$with_frontend" "$cors_origins"
+  download_artifacts "$BIN_PATH" "$FRONTEND_DIR"
+  save_local_version "$LATEST_BACKEND_TAG" "$LATEST_FRONTEND_TAG"
+  write_env_file "$addr" "$port" "$api_path" "$cors_origins"
   write_systemd_unit
   systemctl enable --now "$APP_NAME"
 
@@ -783,37 +697,25 @@ do_install() {
     echo "  配置文件 : ${ENV_FILE}"
     echo "  备份目录 : ${BACKUP_DIR}"
     [[ -x "$CLI_PATH" ]] && echo "  快捷命令 : ${CLI_NAME} (${CLI_PATH})"
+    echo "  运行模式 : 单端口合并 · 本地前端托管模式"
     echo "  后端版本 : ${LATEST_BACKEND_TAG}"
-    if (( with_frontend == 1 )); then
-      echo "  运行模式 : 单端口合并 · 本地前端托管模式"
-      echo "  前端版本 : ${LATEST_FRONTEND_TAG}"
-    else
-      echo "  运行模式 : 单端口合并 · 纯后端模式（未托管本地前端）"
-      echo "  前端版本 : 未启用（disabled）"
-    fi
+    echo "  前端版本 : ${LATEST_FRONTEND_TAG}"
     echo "  Node.js  : $(node -v)"
     echo "  服务监听 : http://${addr}:${port}"
     echo "  API 路径 : ${api_path}"
     if [[ -n "$cors_origins" ]]; then
       echo "  CORS 白名单: ${cors_origins}"
     fi
-    if (( with_frontend == 1 )); then
-      echo "  首次访问 : http://${display_host}:${port}/?api=http://${display_host}:${port}${api_path}"
-      if [[ -n "$cors_origins" && "$cors_origins" != "*" ]]; then
-        local first_origin="${cors_origins%%,*}"
-        echo "  面板地址 : ${first_origin}/?api=${first_origin}${api_path}"
-        echo "  反代提示 : 转发至 http://127.0.0.1:${port}"
-      else
-        echo "  反代提示 : 转发至 http://127.0.0.1:${port}，面板地址为 https://域名/?api=https://域名${api_path}"
-      fi
-      echo "  安全说明 : 无密钥路径的 /api/*、/download/* 与无有效令牌的 /share/* 均返回 404；"
-      echo "             根路径 / 会展示前端页面，打开带 ?api= 链接后浏览器会记住该地址。"
+    echo "  首次访问 : http://${display_host}:${port}/?api=http://${display_host}:${port}${api_path}"
+    if [[ -n "$cors_origins" && "$cors_origins" != "*" ]]; then
+      local first_origin="${cors_origins%%,*}"
+      echo "  面板地址 : ${first_origin}/?api=${first_origin}${api_path}"
+      echo "  反代提示 : 转发至 http://127.0.0.1:${port}"
     else
-      echo "  反代提示 : 只需转发至 http://127.0.0.1:${port}，配置 HTTPS 域名即可"
-      echo "  管理入口 : ${OFFICIAL_FRONTEND_URL}/?api=https://域名${api_path}"
-      echo "             （直连测试: ${OFFICIAL_FRONTEND_URL}/?api=http://${display_host}:${port}${api_path}）"
-      echo "  安全说明 : 根路径 /、无密钥路径的 /api/* 与 /download/*、无有效令牌的 /share/* 均返回 404。"
+      echo "  反代提示 : 转发至 http://127.0.0.1:${port}，面板地址为 https://域名/?api=https://域名${api_path}"
     fi
+    echo "  安全说明 : 无密钥路径的 /api/*、/download/* 与无有效令牌的 /share/* 均返回 404；"
+    echo "             根路径 / 展示前端页面，打开带 ?api= 链接后浏览器会记住该地址。"
     log_warn "请妥善保管 API 路径 ${api_path}，切勿泄露给他人。"
   else
     log_err "服务启动或安全校验失败，最近日志："
@@ -832,15 +734,15 @@ do_check() {
   api_path="$(get_env_val "SUB_STORE_FRONTEND_BACKEND_PATH" "")"
   node_ver="$(node -v 2>/dev/null || echo '未安装')"
   is_merge_mode && merge_mode=1
-  has_frontend_enabled && fe_enabled=1
-  fetch_latest_releases "$fe_enabled"
+  has_env_flag "SUB_STORE_FRONTEND_PATH" && fe_enabled=1
+  fetch_latest_releases
 
   echo "----------------------------------------"
   echo "后端版本 : ${local_be:-unknown} -> 最新: ${LATEST_BACKEND_TAG}"
   if (( fe_enabled == 1 )); then
     echo "前端版本 : ${local_fe:-unknown} -> 最新: ${LATEST_FRONTEND_TAG}"
   else
-    echo "前端版本 : 未启用（纯后端模式）"
+    echo "前端版本 : 未启用（建议运行 upgrade 自动开启）"
   fi
   echo "Node.js  : ${node_ver}"
   echo "运行状态 : $(systemctl is-active "$APP_NAME" 2>/dev/null || echo 'inactive')"
@@ -876,9 +778,9 @@ do_check() {
     fi
   elif (( merge_mode == 1 && fe_enabled == 1 )) && ! has_env_flag "SUB_STORE_CORS_ALLOWED_ORIGINS"; then
     log_warn "提示：合并模式启用本地前端且未设置 SUB_STORE_CORS_ALLOWED_ORIGINS，自定义域名反代会导致 JS/CSS 返回 403 CORS origin not allowed。"
-    log_warn "请运行: sudo ${CLI_NAME} frontend enable --cors https://你的域名"
-  elif [[ "$local_be" == "$LATEST_BACKEND_TAG" ]] && { (( fe_enabled == 0 )) || [[ "$local_fe" == "$LATEST_FRONTEND_TAG" ]]; }; then
-    log_ok "当前已安装的组件均已是最新版本。"
+    log_warn "请编辑 ${ENV_FILE} 加入 SUB_STORE_CORS_ALLOWED_ORIGINS=https://你的域名,${DEFAULT_CORS_ORIGINS} 后执行 systemctl restart ${APP_NAME}"
+  elif [[ "$local_be" == "$LATEST_BACKEND_TAG" && "$local_fe" == "$LATEST_FRONTEND_TAG" && "$fe_enabled" -eq 1 ]]; then
+    log_ok "当前前后端均已是最新版本。"
   else
     if [[ -x "$CLI_PATH" ]]; then
       log_warn "可运行升级命令: sudo ${CLI_NAME} upgrade"
@@ -1008,39 +910,28 @@ harden_legacy_env_on_upgrade() {
       set_env_var "SUB_STORE_FRONTEND_BACKEND_PATH" "$cur_api_path" "$ENV_FILE"
       set_env_var "SUB_STORE_BACKEND_PREFIX" "true" "$ENV_FILE"
       log_ok "已启用 SUB_STORE_BACKEND_PREFIX=true，后端端口现已拦截无密钥路径请求。"
-      UPGRADE_MIGRATION_RESULT="keep_dual"
       return 0
     fi
 
-    local new_port="" keep_fe_ans="" keep_fe=0
+    local new_port=""
     while true; do
       read -r -p "请输入单端口合并模式的监听端口 [默认 ${cur_fe_port}]: " new_port || true
       new_port="${new_port:-$cur_fe_port}"
       validate_port "$new_port" && break
       log_warn "请输入 1024-65535 之间的有效端口号"
     done
-    read -r -p "是否保留本地前端托管？[Y/n]（默认 Y=保留本地前端；输入 n 则切为纯后端模式，根路径 / 返回 404）: " keep_fe_ans || true
-    if [[ "${keep_fe_ans,,}" == "n" || "${keep_fe_ans,,}" == "no" ]]; then
-      keep_fe=0
-      UPGRADE_MIGRATION_RESULT="merge_pure_be"
-    else
-      keep_fe=1
-      UPGRADE_MIGRATION_RESULT="merge_with_fe"
-      if [[ -z "$cur_cors" ]]; then
-        local raw_cors=""
-        read -r -p "请输入前端访问域名/Origin（如 https://sub.example.com，直接回车跳过）: " raw_cors || true
-        if [[ -n "${raw_cors// /}" ]]; then
-          cur_cors="$(merge_with_default_cors "$raw_cors")"
-        else
-          log_warn "未设置 SUB_STORE_CORS_ALLOWED_ORIGINS：自定义域名反代访问本地前端将因 403 CORS origin not allowed 无法加载页面。"
-        fi
+    if [[ -z "$cur_cors" ]]; then
+      local raw_cors=""
+      read -r -p "请输入前端访问域名/Origin（如 https://sub.example.com，直接回车跳过）: " raw_cors || true
+      if [[ -n "${raw_cors// /}" ]]; then
+        cur_cors="$(merge_with_default_cors "$raw_cors")"
+      else
+        log_warn "未设置 SUB_STORE_CORS_ALLOWED_ORIGINS：自定义域名反代访问本地前端将因 403 CORS origin not allowed 无法加载页面。"
       fi
     fi
-    write_env_file "$cur_addr" "$new_port" "$cur_api_path" "$keep_fe" "$cur_cors" "$extra_lines"
+    write_env_file "$cur_addr" "$new_port" "$cur_api_path" "$cur_cors" "$extra_lines"
     log_ok "已迁移至单端口合并模式（监听 ${cur_addr}:${new_port}，API 路径 ${cur_api_path}）。"
-    if (( keep_fe == 0 )); then
-      log_info "管理入口: ${OFFICIAL_FRONTEND_URL}/?api=https://域名${cur_api_path}"
-    elif [[ -n "$cur_cors" && "$cur_cors" != "*" ]]; then
+    if [[ -n "$cur_cors" && "$cur_cors" != "*" ]]; then
       log_info "管理入口: ${cur_cors%%,*}/?api=${cur_cors%%,*}${cur_api_path}"
     else
       log_info "管理入口: https://域名/?api=https://域名${cur_api_path}"
@@ -1052,7 +943,6 @@ harden_legacy_env_on_upgrade() {
   set_env_var "SUB_STORE_FRONTEND_BACKEND_PATH" "$cur_api_path" "$ENV_FILE"
   set_env_var "SUB_STORE_BACKEND_PREFIX" "true" "$ENV_FILE"
   log_warn "非交互模式下已自动启用 SUB_STORE_BACKEND_PREFIX=true 以立即阻断无密钥路径访问，建议后续手动迁移至单端口合并模式。"
-  UPGRADE_MIGRATION_RESULT="keep_dual"
 }
 
 do_upgrade() {
@@ -1062,27 +952,24 @@ do_upgrade() {
   ensure_deps
   ensure_node
 
-  local local_be local_fe fe_enabled=0 legacy_insecure=0
+  local local_be local_fe fe_missing=0 legacy_insecure=0
   local_be="$(get_local_version backend)"
   local_fe="$(get_local_version frontend)"
-  has_frontend_enabled && fe_enabled=1
+  if is_merge_mode && ! has_env_flag "SUB_STORE_FRONTEND_PATH"; then
+    fe_missing=1
+  fi
   is_legacy_insecure_env && legacy_insecure=1
-  fetch_latest_releases "$fe_enabled"
+  fetch_latest_releases
 
   log_info "后端版本: ${local_be:-unknown} -> 最新: ${LATEST_BACKEND_TAG}"
-  if (( fe_enabled == 1 )); then
-    log_info "前端版本: ${local_fe:-unknown} -> 最新: ${LATEST_FRONTEND_TAG}"
-  else
-    log_info "前端状态: 未启用（纯后端模式）"
-  fi
+  log_info "前端版本: ${local_fe:-unknown} -> 最新: ${LATEST_FRONTEND_TAG}"
 
-  if (( legacy_insecure == 0 )) \
-    && [[ "$local_be" == "$LATEST_BACKEND_TAG" ]] \
-    && { (( fe_enabled == 0 )) || [[ "$local_fe" == "$LATEST_FRONTEND_TAG" ]]; } \
+  if (( legacy_insecure == 0 && fe_missing == 0 )) \
+    && [[ "$local_be" == "$LATEST_BACKEND_TAG" && "$local_fe" == "$LATEST_FRONTEND_TAG" ]] \
     && [[ "$force" != "--force" ]]; then
     if [[ -t 0 ]]; then
       local ans=""
-      read -r -p "当前已安装的组件均已是最新版本，是否强制重新下载覆盖？[y/N]: " ans
+      read -r -p "当前前后端均已是最新版本，是否强制重新下载覆盖？[y/N]: " ans
       [[ "${ans,,}" == "y" ]] || return 0
     else
       log_ok "当前已是最新版本，无需升级。"
@@ -1096,11 +983,7 @@ do_upgrade() {
   new_frontend="${tmp_dir}/frontend.new"
   rollback_dir="${tmp_dir}/rollback"
 
-  if (( fe_enabled == 1 )); then
-    download_artifacts "$new_bin" "$new_frontend"
-  else
-    download_artifacts "$new_bin"
-  fi
+  download_artifacts "$new_bin" "$new_frontend"
 
   log_info "升级前自动执行停服备份..."
   create_backup 0 1
@@ -1113,30 +996,32 @@ do_upgrade() {
   [[ -d "$FRONTEND_DIR" ]] && cp -a "$FRONTEND_DIR" "${rollback_dir}/frontend"
   [[ -f "$VERSION_FILE" ]] && cp -a "$VERSION_FILE" "${rollback_dir}/.version"
 
-  local UPGRADE_MIGRATION_RESULT="" target_fe_ver="disabled"
   if (( legacy_insecure == 1 )); then
     harden_legacy_env_on_upgrade
-  fi
-
-  if [[ "$UPGRADE_MIGRATION_RESULT" == "merge_with_fe" && ! -d "$new_frontend" ]]; then
-    fetch_latest_releases 1
-    download_frontend_only "$new_frontend"
+  elif (( fe_missing == 1 )); then
+    set_env_var "SUB_STORE_FRONTEND_PATH" "$FRONTEND_DIR" "$ENV_FILE"
+    log_info "已自动启用本地前端托管: SUB_STORE_FRONTEND_PATH=${FRONTEND_DIR}"
+    if ! has_env_flag "SUB_STORE_CORS_ALLOWED_ORIGINS"; then
+      if [[ -t 0 ]]; then
+        local raw_cors=""
+        read -r -p "请输入前端访问域名/Origin（如 https://sub.example.com，直接回车跳过）: " raw_cors || true
+        if [[ -n "${raw_cors// /}" ]]; then
+          set_env_var "SUB_STORE_CORS_ALLOWED_ORIGINS" "$(merge_with_default_cors "$raw_cors")" "$ENV_FILE"
+        else
+          log_warn "未设置 SUB_STORE_CORS_ALLOWED_ORIGINS：自定义域名反代访问本地前端将返回 403 CORS origin not allowed。"
+        fi
+      else
+        log_warn "未设置 SUB_STORE_CORS_ALLOWED_ORIGINS：如通过自定义域名反代访问，请编辑 ${ENV_FILE} 添加域名并重启服务。"
+      fi
+    fi
   fi
 
   install -m 0644 -o root -g root "$new_bin" "$BIN_PATH"
-  if [[ "$UPGRADE_MIGRATION_RESULT" == "merge_pure_be" ]]; then
-    rm -rf "$FRONTEND_DIR"
-    target_fe_ver="disabled"
-  elif has_frontend_enabled; then
-    rm -rf "$FRONTEND_DIR"
-    cp -a "$new_frontend" "$FRONTEND_DIR"
-    chown -R root:root "$FRONTEND_DIR"
-    chmod -R a+rX "$FRONTEND_DIR"
-    target_fe_ver="$LATEST_FRONTEND_TAG"
-  else
-    target_fe_ver="disabled"
-  fi
-  save_local_version "$LATEST_BACKEND_TAG" "$target_fe_ver"
+  rm -rf "$FRONTEND_DIR"
+  cp -a "$new_frontend" "$FRONTEND_DIR"
+  chown -R root:root "$FRONTEND_DIR"
+  chmod -R a+rX "$FRONTEND_DIR"
+  save_local_version "$LATEST_BACKEND_TAG" "$LATEST_FRONTEND_TAG"
   write_systemd_unit
 
   systemctl start "$APP_NAME"
@@ -1249,12 +1134,11 @@ do_restore() {
   [[ -d "$restored_data" ]] || die "无效的备份包：未找到 sub-store/data 目录"
   [[ -f "$restored_env" ]] || die "无效的备份包：未找到 sub-store/sub-store.env"
 
-  local b_addr="" b_port="" b_api_port="" b_api_path="" b_merge=0 b_fe=0 b_insecure=0 summary=""
+  local b_addr="" b_port="" b_api_port="" b_api_path="" b_fe=0 b_insecure=0 summary=""
   b_api_path="$(get_env_val "SUB_STORE_FRONTEND_BACKEND_PATH" "" "$restored_env")"
-  has_frontend_enabled "$restored_env" && b_fe=1
+  has_env_flag "SUB_STORE_FRONTEND_PATH" "$restored_env" && b_fe=1
 
   if is_merge_mode "$restored_env"; then
-    b_merge=1
     b_addr="$(get_env_val "SUB_STORE_BACKEND_API_HOST" "$DEFAULT_ADDR" "$restored_env")"
     b_port="$(get_env_val "SUB_STORE_BACKEND_API_PORT" "$DEFAULT_PORT" "$restored_env")"
     validate_addr "$b_addr" || die "备份配置中的监听地址无效: ${b_addr}"
@@ -1293,7 +1177,7 @@ do_restore() {
     need_fe_download=1
     staged_fe="${tmp_dir}/frontend.restore"
     log_info "备份配置启用了本地前端，但当前未安装前端文件，正在下载最新前端..."
-    fetch_latest_releases 1
+    fetch_latest_releases
     download_frontend_only "$staged_fe"
   fi
 
@@ -1337,171 +1221,7 @@ do_restore() {
   fi
 }
 
-# ---------------- 6. 本地前端开关 ----------------
-
-do_frontend() {
-  local action="${1:-}"
-  shift || true
-  is_installed || die "未检测到已安装的 Sub-Store"
-
-  case "$action" in
-    enable)
-      local cors_arg=""
-      while [[ $# -gt 0 ]]; do
-        case "$1" in
-          --cors)
-            [[ $# -ge 2 ]] || die "--cors 需要提供允许的 Origin 列表"
-            cors_arg="$2"
-            shift 2
-            ;;
-          --cors=*)
-            cors_arg="${1#*=}"
-            shift
-            ;;
-          *)
-            die "未知 frontend enable 参数: $1"
-            ;;
-        esac
-      done
-
-      if is_legacy_insecure_env; then
-        die "检测到旧版未加固配置，请先运行 upgrade 迁移至单端口合并模式后再管理前端"
-      fi
-
-      local cors_val="" existing_cors=""
-      existing_cors="$(get_env_val "SUB_STORE_CORS_ALLOWED_ORIGINS" "")"
-      if [[ -n "$cors_arg" ]]; then
-        cors_val="$(merge_with_default_cors "$cors_arg")"
-      elif [[ -n "$existing_cors" ]]; then
-        cors_val="$existing_cors"
-      elif [[ -t 0 ]]; then
-        local raw_cors=""
-        read -r -p "请输入前端访问域名/Origin（如 https://sub.example.com，直接回车跳过）: " raw_cors || true
-        if [[ -n "${raw_cors// /}" ]]; then
-          cors_val="$(merge_with_default_cors "$raw_cors")"
-        else
-          log_warn "未设置 SUB_STORE_CORS_ALLOWED_ORIGINS：自定义域名反代访问本地前端将因 403 CORS origin not allowed 无法加载页面。"
-        fi
-      else
-        log_warn "未设置 SUB_STORE_CORS_ALLOWED_ORIGINS：合并模式下自定义域名反代需传入 --cors https://你的域名 以免出现 403。"
-      fi
-
-      ensure_deps
-      fetch_latest_releases 1
-      local tmp_dir staged_fe rollback_dir
-      tmp_dir="$(new_work_dir)"
-      staged_fe="${tmp_dir}/frontend.enable"
-      rollback_dir="${tmp_dir}/rollback"
-      download_frontend_only "$staged_fe"
-
-      mkdir -p "$rollback_dir"
-      cp -a "$ENV_FILE" "${rollback_dir}/sub-store.env"
-      [[ -d "$FRONTEND_DIR" ]] && cp -a "$FRONTEND_DIR" "${rollback_dir}/frontend"
-      [[ -f "$VERSION_FILE" ]] && cp -a "$VERSION_FILE" "${rollback_dir}/.version"
-
-      if systemctl is-active --quiet "$APP_NAME"; then
-        systemctl stop "$APP_NAME"
-      fi
-
-      rm -rf "$FRONTEND_DIR"
-      cp -a "$staged_fe" "$FRONTEND_DIR"
-      chown -R root:root "$FRONTEND_DIR"
-      chmod -R a+rX "$FRONTEND_DIR"
-      set_env_var "SUB_STORE_FRONTEND_PATH" "$FRONTEND_DIR" "$ENV_FILE"
-      if [[ -n "$cors_val" ]]; then
-        set_env_var "SUB_STORE_CORS_ALLOWED_ORIGINS" "$cors_val" "$ENV_FILE"
-      fi
-      save_local_version "$(get_local_version backend)" "$LATEST_FRONTEND_TAG"
-
-      systemctl start "$APP_NAME"
-      if wait_service_ready; then
-        local api_path first_origin=""
-        api_path="$(get_env_val "SUB_STORE_FRONTEND_BACKEND_PATH" "")"
-        log_ok "已启用本地前端托管（版本: ${LATEST_FRONTEND_TAG}）！"
-        if [[ -n "$cors_val" ]]; then
-          echo "  CORS 白名单: ${cors_val}"
-          if [[ "$cors_val" != "*" ]]; then
-            first_origin="${cors_val%%,*}"
-            echo "  访问入口   : ${first_origin}/?api=${first_origin}${api_path}"
-          fi
-        fi
-        if [[ -z "$first_origin" ]]; then
-          echo "  访问入口   : https://域名/?api=https://域名${api_path}"
-        fi
-      else
-        log_err "启用本地前端后启动或校验失败，正在回滚..."
-        journalctl -u "$APP_NAME" -n 25 --no-pager || true
-        systemctl stop "$APP_NAME" 2>/dev/null || true
-        cp -a "${rollback_dir}/sub-store.env" "$ENV_FILE"
-        chown root:"${APP_USER}" "$ENV_FILE"
-        chmod 0640 "$ENV_FILE"
-        if [[ -d "${rollback_dir}/frontend" ]]; then
-          rm -rf "$FRONTEND_DIR"
-          cp -a "${rollback_dir}/frontend" "$FRONTEND_DIR"
-          chown -R root:root "$FRONTEND_DIR"
-          chmod -R a+rX "$FRONTEND_DIR"
-        else
-          rm -rf "$FRONTEND_DIR"
-        fi
-        if [[ -f "${rollback_dir}/.version" ]]; then
-          cp -a "${rollback_dir}/.version" "$VERSION_FILE"
-        else
-          rm -f "$VERSION_FILE"
-        fi
-        systemctl start "$APP_NAME" || true
-        die "启用本地前端失败，已回滚原配置。"
-      fi
-      ;;
-    disable)
-      is_merge_mode || die "旧版双端口模式不支持单独关闭前端，请先运行 upgrade 迁移至单端口合并模式"
-      local tmp_dir rollback_dir
-      tmp_dir="$(new_work_dir)"
-      rollback_dir="${tmp_dir}/rollback"
-      mkdir -p "$rollback_dir"
-      cp -a "$ENV_FILE" "${rollback_dir}/sub-store.env"
-      [[ -d "$FRONTEND_DIR" ]] && cp -a "$FRONTEND_DIR" "${rollback_dir}/frontend"
-      [[ -f "$VERSION_FILE" ]] && cp -a "$VERSION_FILE" "${rollback_dir}/.version"
-
-      if systemctl is-active --quiet "$APP_NAME"; then
-        systemctl stop "$APP_NAME"
-      fi
-
-      unset_env_var "SUB_STORE_FRONTEND_PATH" "$ENV_FILE"
-      rm -rf "$FRONTEND_DIR"
-      save_local_version "$(get_local_version backend)" "disabled"
-
-      systemctl start "$APP_NAME"
-      if wait_service_ready; then
-        log_ok "已关闭本地前端托管，当前为纯后端模式（根路径 / 返回 404）。"
-      else
-        log_err "关闭本地前端后启动或校验失败，正在回滚..."
-        journalctl -u "$APP_NAME" -n 25 --no-pager || true
-        systemctl stop "$APP_NAME" 2>/dev/null || true
-        cp -a "${rollback_dir}/sub-store.env" "$ENV_FILE"
-        chown root:"${APP_USER}" "$ENV_FILE"
-        chmod 0640 "$ENV_FILE"
-        if [[ -d "${rollback_dir}/frontend" ]]; then
-          rm -rf "$FRONTEND_DIR"
-          cp -a "${rollback_dir}/frontend" "$FRONTEND_DIR"
-          chown -R root:root "$FRONTEND_DIR"
-          chmod -R a+rX "$FRONTEND_DIR"
-        fi
-        if [[ -f "${rollback_dir}/.version" ]]; then
-          cp -a "${rollback_dir}/.version" "$VERSION_FILE"
-        else
-          rm -f "$VERSION_FILE"
-        fi
-        systemctl start "$APP_NAME" || true
-        die "关闭本地前端失败，已回滚原配置。"
-      fi
-      ;;
-    *)
-      die "用法: frontend <enable [--cors ORIGINS] | disable>"
-      ;;
-  esac
-}
-
-# ---------------- 7. 卸载 ----------------
+# ---------------- 6. 卸载 ----------------
 
 do_uninstall() {
   local force="${1:-}"
@@ -1622,19 +1342,11 @@ usage() {
 用法: sudo bash $0 [命令] [选项]
 
 命令:
-  install [选项]                安装 Sub-Store（单端口合并模式，默认监听 ${DEFAULT_ADDR}:${DEFAULT_PORT}，默认托管本地前端）
-    --addr ADDR                 监听地址（127.0.0.1 或 0.0.0.0，默认 ${DEFAULT_ADDR}）
-    --port PORT                 监听端口（1024-65535，默认 ${DEFAULT_PORT}）
-    --api-path PATH             后端 API 密钥路径（缺省自动生成随机路径，禁用 /share、/api、/download）
-    --with-frontend             启用本地前端静态文件托管（默认）
-    --no-frontend               禁用本地前端托管（纯后端模式，根路径 / 返回 404）
-    --cors ORIGINS              自定义 SUB_STORE_CORS_ALLOWED_ORIGINS（逗号分隔）
+  install                       交互安装 Sub-Store（单端口合并模式，默认监听 ${DEFAULT_ADDR}:${DEFAULT_PORT}，托管本地前端）
   check | version               检测本地组件版本、运行模式与安全状态
   upgrade [--force]             自动备份并升级（旧版双端口配置会自动提示迁移或加固）
   backup                        停服一致性备份（打包 data 与 sub-store.env，默认保留最近 ${BACKUP_KEEP_COUNT} 份）
   restore [FILE|--latest] [-y]  从备份恢复 data 与 sub-store.env
-  frontend enable [--cors URL]  启用本地前端托管并写入 CORS 白名单（自动合并官方前端域名）
-  frontend disable              关闭本地前端托管（切回纯后端模式，根路径 / 返回 404）
   uninstall [-y|--yes]          自动备份后彻底卸载（保留 ${BACKUP_DIR}）
   self-update                   同步远程最新管理脚本至 ${CLI_PATH}
 EOF
@@ -1646,69 +1358,13 @@ main() {
   case "${1:-}" in
     "") show_menu ;;
     install)
-      shift
-      local addr_arg="" port_arg="" api_path_arg="" with_frontend_arg="" cors_arg=""
-      while [[ $# -gt 0 ]]; do
-        case "$1" in
-          --addr)
-            [[ $# -ge 2 ]] || die "--addr 需要提供地址参数 (127.0.0.1 或 0.0.0.0)"
-            addr_arg="$2"
-            shift 2
-            ;;
-          --addr=*)
-            addr_arg="${1#*=}"
-            shift
-            ;;
-          --port)
-            [[ $# -ge 2 ]] || die "--port 需要提供端口参数"
-            port_arg="$2"
-            shift 2
-            ;;
-          --port=*)
-            port_arg="${1#*=}"
-            shift
-            ;;
-          --api-port|--api-port=*)
-            die "--api-port 已废弃：现采用单端口合并模式（SUB_STORE_BACKEND_MERGE=true），请仅使用 --port"
-            ;;
-          --api-path)
-            [[ $# -ge 2 ]] || die "--api-path 需要提供路径参数"
-            api_path_arg="$2"
-            shift 2
-            ;;
-          --api-path=*)
-            api_path_arg="${1#*=}"
-            shift
-            ;;
-          --with-frontend)
-            with_frontend_arg="1"
-            shift
-            ;;
-          --no-frontend)
-            with_frontend_arg="0"
-            shift
-            ;;
-          --cors)
-            [[ $# -ge 2 ]] || die "--cors 需要提供允许的 Origin 列表"
-            cors_arg="$2"
-            shift 2
-            ;;
-          --cors=*)
-            cors_arg="${1#*=}"
-            shift
-            ;;
-          *)
-            die "未知 install 参数: $1"
-            ;;
-        esac
-      done
-      do_install "$addr_arg" "$port_arg" "$api_path_arg" "$with_frontend_arg" "$cors_arg"
+      [[ $# -eq 1 ]] || die "install 不支持命令行参数，请直接运行交互安装"
+      do_install
       ;;
     check|version)   do_check ;;
     upgrade|update)  do_upgrade "${2:-}" ;;
     backup)          do_backup ;;
     restore)         shift; do_restore "$@" ;;
-    frontend)        shift; do_frontend "$@" ;;
     uninstall)                 do_uninstall "${2:-}" ;;
     self-update|update-script) do_self_update ;;
     -h|--help|help)            usage ;;
