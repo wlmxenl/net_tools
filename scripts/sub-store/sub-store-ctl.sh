@@ -586,7 +586,7 @@ write_env_file() {
   local addr="${1:-$DEFAULT_ADDR}"
   local port="${2:-$DEFAULT_PORT}"
   local api_path="$3"
-  local with_frontend="${4:-0}"
+  local with_frontend="${4:-1}"
   local cors_origins="${5:-}"
   local extra_lines="${6:-}"
 
@@ -720,15 +720,14 @@ do_install() {
     with_frontend="$(parse_bool_flag "$cli_with_frontend" "SUB_STORE_WITH_FRONTEND")"
   elif [[ -t 0 ]]; then
     local fe_ans=""
-    read -r -p "是否托管本地前端面板？[y/N]（默认 N=纯后端模式，根路径 / 返回 404，推荐搭配官方在线前端使用）: " fe_ans || true
-    if [[ "${fe_ans,,}" == "y" || "${fe_ans,,}" == "yes" ]]; then
-      with_frontend=1
-      log_warn "已选择托管本地前端：访问域名根路径 / 将展示前端界面，且浏览器在打开带 ?api= 链接后会通过 localStorage 记住后端地址。"
-    else
+    read -r -p "是否托管本地前端面板？[Y/n]（默认 Y=单端口合并托管本地前端；输入 n 则切为纯后端模式，根路径 / 返回 404）: " fe_ans || true
+    if [[ "${fe_ans,,}" == "n" || "${fe_ans,,}" == "no" ]]; then
       with_frontend=0
+    else
+      with_frontend=1
     fi
   else
-    with_frontend=0
+    with_frontend=1
   fi
 
   if [[ -n "$cors_origins" ]]; then
@@ -800,7 +799,13 @@ do_install() {
     fi
     if (( with_frontend == 1 )); then
       echo "  首次访问 : http://${display_host}:${port}/?api=http://${display_host}:${port}${api_path}"
-      echo "  反代提示 : 转发至 http://127.0.0.1:${port}，面板地址为 https://域名/?api=https://域名${api_path}"
+      if [[ -n "$cors_origins" && "$cors_origins" != "*" ]]; then
+        local first_origin="${cors_origins%%,*}"
+        echo "  面板地址 : ${first_origin}/?api=${first_origin}${api_path}"
+        echo "  反代提示 : 转发至 http://127.0.0.1:${port}"
+      else
+        echo "  反代提示 : 转发至 http://127.0.0.1:${port}，面板地址为 https://域名/?api=https://域名${api_path}"
+      fi
       echo "  安全说明 : 无密钥路径的 /api/*、/download/* 与无有效令牌的 /share/* 均返回 404；"
       echo "             根路径 / 会展示前端页面，打开带 ?api= 链接后浏览器会记住该地址。"
     else
@@ -1014,8 +1019,11 @@ harden_legacy_env_on_upgrade() {
       validate_port "$new_port" && break
       log_warn "请输入 1024-65535 之间的有效端口号"
     done
-    read -r -p "是否保留本地前端托管？[y/N]（默认 N=纯后端模式，根路径 / 返回 404）: " keep_fe_ans || true
-    if [[ "${keep_fe_ans,,}" == "y" || "${keep_fe_ans,,}" == "yes" ]]; then
+    read -r -p "是否保留本地前端托管？[Y/n]（默认 Y=保留本地前端；输入 n 则切为纯后端模式，根路径 / 返回 404）: " keep_fe_ans || true
+    if [[ "${keep_fe_ans,,}" == "n" || "${keep_fe_ans,,}" == "no" ]]; then
+      keep_fe=0
+      UPGRADE_MIGRATION_RESULT="merge_pure_be"
+    else
       keep_fe=1
       UPGRADE_MIGRATION_RESULT="merge_with_fe"
       if [[ -z "$cur_cors" ]]; then
@@ -1027,14 +1035,13 @@ harden_legacy_env_on_upgrade() {
           log_warn "未设置 SUB_STORE_CORS_ALLOWED_ORIGINS：自定义域名反代访问本地前端将因 403 CORS origin not allowed 无法加载页面。"
         fi
       fi
-    else
-      keep_fe=0
-      UPGRADE_MIGRATION_RESULT="merge_pure_be"
     fi
     write_env_file "$cur_addr" "$new_port" "$cur_api_path" "$keep_fe" "$cur_cors" "$extra_lines"
     log_ok "已迁移至单端口合并模式（监听 ${cur_addr}:${new_port}，API 路径 ${cur_api_path}）。"
     if (( keep_fe == 0 )); then
       log_info "管理入口: ${OFFICIAL_FRONTEND_URL}/?api=https://域名${cur_api_path}"
+    elif [[ -n "$cur_cors" && "$cur_cors" != "*" ]]; then
+      log_info "管理入口: ${cur_cors%%,*}/?api=${cur_cors%%,*}${cur_api_path}"
     else
       log_info "管理入口: https://域名/?api=https://域名${cur_api_path}"
     fi
@@ -1615,12 +1622,12 @@ usage() {
 用法: sudo bash $0 [命令] [选项]
 
 命令:
-  install [选项]                安装 Sub-Store（单端口合并模式，默认监听 ${DEFAULT_ADDR}:${DEFAULT_PORT}，默认纯后端）
+  install [选项]                安装 Sub-Store（单端口合并模式，默认监听 ${DEFAULT_ADDR}:${DEFAULT_PORT}，默认托管本地前端）
     --addr ADDR                 监听地址（127.0.0.1 或 0.0.0.0，默认 ${DEFAULT_ADDR}）
     --port PORT                 监听端口（1024-65535，默认 ${DEFAULT_PORT}）
     --api-path PATH             后端 API 密钥路径（缺省自动生成随机路径，禁用 /share、/api、/download）
-    --with-frontend             启用本地前端静态文件托管（默认关闭，根路径 / 返回 404）
-    --no-frontend               显式禁用本地前端托管（纯后端模式，默认）
+    --with-frontend             启用本地前端静态文件托管（默认）
+    --no-frontend               禁用本地前端托管（纯后端模式，根路径 / 返回 404）
     --cors ORIGINS              自定义 SUB_STORE_CORS_ALLOWED_ORIGINS（逗号分隔）
   check | version               检测本地组件版本、运行模式与安全状态
   upgrade [--force]             自动备份并升级（旧版双端口配置会自动提示迁移或加固）
