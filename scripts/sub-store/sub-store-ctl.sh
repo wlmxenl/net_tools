@@ -1,0 +1,997 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# Sub-Store 原生 Node.js 一键管理脚本（安装 / 检测 / 升级 / 备份 / 恢复 / 卸载）
+# 适用于 Debian / Ubuntu (x86_64 / arm64)
+# ==============================================================================
+
+APP_NAME="sub-store"
+APP_USER="sub-store"
+INSTALL_DIR="/opt/sub-store"
+BIN_PATH="${INSTALL_DIR}/sub-store.bundle.js"
+FRONTEND_DIR="${INSTALL_DIR}/frontend"
+DATA_DIR="${INSTALL_DIR}/data"
+ENV_FILE="${INSTALL_DIR}/sub-store.env"
+VERSION_FILE="${INSTALL_DIR}/.version"
+SERVICE_FILE="/etc/systemd/system/${APP_NAME}.service"
+BACKUP_DIR="/root/backups/sub-store"
+BACKUP_KEEP_COUNT="${BACKUP_KEEP_COUNT:-7}"
+
+DEFAULT_ADDR="127.0.0.1"
+DEFAULT_PORT="3000"
+DEFAULT_API_PORT="3001"
+
+BACKEND_REPO="sub-store-org/Sub-Store"
+FRONTEND_REPO="sub-store-org/Sub-Store-Front-End"
+NODESOURCE_SETUP_URL="https://deb.nodesource.com/setup_24.x"
+
+TMP_DIR=""
+LATEST_BACKEND_TAG=""
+LATEST_FRONTEND_TAG=""
+BACKEND_URL=""
+FRONTEND_URL=""
+LAST_BACKUP_FILE=""
+
+# ---------------- 日志与清理 ----------------
+
+log_info() { printf '\033[1;34m[INFO]\033[0m %s\n' "$*"; }
+log_ok()   { printf '\033[1;32m[OK]\033[0m %s\n' "$*"; }
+log_warn() { printf '\033[1;33m[WARN]\033[0m %s\n' "$*"; }
+log_err()  { printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2; }
+
+die() {
+  log_err "$*"
+  exit 1
+}
+
+cleanup_tmp() {
+  if [[ -n "${TMP_DIR:-}" && -d "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR"
+  fi
+  TMP_DIR=""
+}
+
+trap cleanup_tmp EXIT
+
+new_work_dir() {
+  if [[ -z "${TMP_DIR:-}" || ! -d "$TMP_DIR" ]]; then
+    TMP_DIR="$(mktemp -d /var/tmp/sub-store-mgr.XXXXXX)"
+    chmod 0700 "$TMP_DIR"
+  fi
+  mktemp -d "${TMP_DIR}/work.XXXXXX"
+}
+
+# ---------------- 基础检查 ----------------
+
+require_root() {
+  [[ "$EUID" -eq 0 ]] || die "请使用 root 权限运行（例如：sudo bash $0 $*）"
+}
+
+require_systemd() {
+  [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1 \
+    || die "当前系统未启用 systemd"
+}
+
+detect_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64)  echo "amd64" ;;
+    aarch64|arm64) echo "arm64" ;;
+    *) die "不支持的 CPU 架构: $(uname -m)（仅支持 amd64 / arm64）" ;;
+  esac
+}
+
+ensure_deps() {
+  local pkgs=()
+  command -v curl >/dev/null 2>&1 || pkgs+=("curl")
+  command -v tar >/dev/null 2>&1 || pkgs+=("tar")
+  command -v gzip >/dev/null 2>&1 || pkgs+=("gzip")
+  command -v unzip >/dev/null 2>&1 || pkgs+=("unzip")
+  command -v openssl >/dev/null 2>&1 || pkgs+=("openssl")
+  [[ -f /etc/ssl/certs/ca-certificates.crt ]] || pkgs+=("ca-certificates")
+
+  if [[ "${#pkgs[@]}" -gt 0 ]]; then
+    log_info "安装缺失依赖: ${pkgs[*]}"
+    command -v apt-get >/dev/null 2>&1 || die "仅支持 Debian / Ubuntu (apt-get)，请手动安装: ${pkgs[*]}"
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq "${pkgs[@]}"
+  fi
+}
+
+ensure_node() {
+  local need_install=0 node_ver="" node_major=0 node_minor=0
+  if ! command -v node >/dev/null 2>&1; then
+    need_install=1
+  else
+    node_ver="$(node -v 2>/dev/null || true)"
+    if [[ "$node_ver" =~ ^v([0-9]+)\.([0-9]+) ]]; then
+      node_major="${BASH_REMATCH[1]}"
+      node_minor="${BASH_REMATCH[2]}"
+    fi
+    if ! (( node_major > 22 || (node_major == 22 && node_minor >= 19) )); then
+      log_warn "检测到当前 Node.js 版本过低 (${node_ver:-unknown})，需要 >= v22.19.0（推荐 24.x LTS）"
+      need_install=1
+    fi
+  fi
+
+  if (( need_install == 1 )); then
+    detect_arch >/dev/null
+    log_info "正在通过 NodeSource 安装 Node.js 24.x LTS..."
+    command -v apt-get >/dev/null 2>&1 || die "请手动安装 Node.js >= v22.19.0（推荐 24.x LTS）"
+    export DEBIAN_FRONTEND=noninteractive
+    curl -fsSL "$NODESOURCE_SETUP_URL" | bash -
+    apt-get install -y -qq nodejs
+    log_ok "Node.js 安装完成: $(node -v)"
+  fi
+}
+
+is_installed() {
+  [[ -f "$BIN_PATH" && -d "$FRONTEND_DIR" && -f "$ENV_FILE" && -f "$SERVICE_FILE" ]]
+}
+
+get_local_version() {
+  local key="${1:-backend}" val=""
+  if [[ -f "$VERSION_FILE" ]]; then
+    val="$(sed -nE "s/^${key}=(.*)$/\1/p" "$VERSION_FILE" | head -n 1 || true)"
+  fi
+  if [[ -z "$val" && "$key" == "backend" && -f "$BIN_PATH" ]]; then
+    val="$(sed -nE '1s|^//[[:space:]]*SUB_STORE_BACKEND_VERSION:[[:space:]]*([^[:space:]]+).*|\1|p' "$BIN_PATH" || true)"
+  fi
+  echo "$val"
+}
+
+save_local_version() {
+  local backend_ver="${1:-unknown}"
+  local frontend_ver="${2:-unknown}"
+  cat > "$VERSION_FILE" <<EOF
+backend=${backend_ver}
+frontend=${frontend_ver}
+EOF
+  chmod 0644 "$VERSION_FILE"
+}
+
+get_env_val() {
+  local key="$1" default_val="$2" env_file="${3:-$ENV_FILE}" raw=""
+  if [[ -f "$env_file" ]]; then
+    raw="$(sed -nE "s/^[[:space:]]*${key}=(.*)$/\1/p" "$env_file" | tail -n 1 || true)"
+    if [[ "$raw" =~ ^\"(.*)\"$ ]]; then
+      raw="${BASH_REMATCH[1]}"
+    elif [[ "$raw" =~ ^\'(.*)\'$ ]]; then
+      raw="${BASH_REMATCH[1]}"
+    fi
+  fi
+  echo "${raw:-$default_val}"
+}
+
+wait_service_ready() {
+  local host port api_port i
+  host="$(get_env_val "SUB_STORE_FRONTEND_HOST" "$DEFAULT_ADDR")"
+  port="$(get_env_val "SUB_STORE_FRONTEND_PORT" "$DEFAULT_PORT")"
+  api_port="$(get_env_val "SUB_STORE_BACKEND_API_PORT" "$DEFAULT_API_PORT")"
+  [[ "$host" == "0.0.0.0" ]] && host="127.0.0.1"
+
+  for (( i = 1; i <= 20; i++ )); do
+    if systemctl is-failed --quiet "$APP_NAME"; then
+      return 1
+    fi
+    if systemctl is-active --quiet "$APP_NAME" \
+      && curl -fsS --connect-timeout 2 --max-time 2 -o /dev/null "http://${host}:${port}/" 2>/dev/null \
+      && curl -fsS --connect-timeout 2 --max-time 2 -o /dev/null "http://127.0.0.1:${api_port}/api/utils/env" 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+validate_addr() {
+  [[ "$1" == "127.0.0.1" || "$1" == "0.0.0.0" ]]
+}
+
+validate_port() {
+  local p="$1"
+  [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1024 && p <= 65535 ))
+}
+
+normalize_api_path() {
+  local raw="${1:-}"
+  raw="${raw// /}"
+  [[ -z "$raw" ]] && return 0
+  [[ "$raw" != /* ]] && raw="/${raw}"
+  raw="${raw%/}"
+  [[ -n "$raw" ]] || die "API 路径不能为空或 /"
+  [[ "$raw" != "/share" && "$raw" != /share/* ]] \
+    || die "API 路径不能使用保留前缀 /share"
+  [[ "$raw" =~ ^/[A-Za-z0-9._-]+$ ]] \
+    || die "API 路径格式无效: ${raw}（仅允许字母、数字、._-）"
+  echo "$raw"
+}
+
+# ---------------- 版本获取与文件下载 ----------------
+
+fetch_latest_releases() {
+  ensure_deps
+  local api_json="" effective_url=""
+
+  log_info "获取 Sub-Store 后端最新版本信息..."
+  LATEST_BACKEND_TAG=""
+  BACKEND_URL=""
+  api_json="$(curl -fsSL --connect-timeout 10 --max-time 30 "https://api.github.com/repos/${BACKEND_REPO}/releases/latest" 2>/dev/null || true)"
+  if [[ -n "$api_json" ]]; then
+    LATEST_BACKEND_TAG="$(printf '%s' "$api_json" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | cut -d'"' -f4 || true)"
+    BACKEND_URL="$(printf '%s' "$api_json" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"https://[^"]+/sub-store\.bundle\.js"' | head -n 1 | cut -d'"' -f4 || true)"
+  fi
+  if [[ -z "$LATEST_BACKEND_TAG" || -z "$BACKEND_URL" ]]; then
+    effective_url="$(curl -fsSL --connect-timeout 10 --max-time 30 -o /dev/null -w '%{url_effective}' "https://github.com/${BACKEND_REPO}/releases/latest" 2>/dev/null || true)"
+    if [[ "$effective_url" =~ /releases/tag/([^/?#]+) ]]; then
+      LATEST_BACKEND_TAG="${BASH_REMATCH[1]}"
+      BACKEND_URL="https://github.com/${BACKEND_REPO}/releases/download/${LATEST_BACKEND_TAG}/sub-store.bundle.js"
+    fi
+  fi
+  [[ -n "$LATEST_BACKEND_TAG" && -n "$BACKEND_URL" ]] || die "无法获取后端最新版本信息，请检查网络"
+
+  log_info "获取 Sub-Store 前端最新版本信息..."
+  LATEST_FRONTEND_TAG=""
+  FRONTEND_URL=""
+  api_json="$(curl -fsSL --connect-timeout 10 --max-time 30 "https://api.github.com/repos/${FRONTEND_REPO}/releases/latest" 2>/dev/null || true)"
+  if [[ -n "$api_json" ]]; then
+    LATEST_FRONTEND_TAG="$(printf '%s' "$api_json" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | cut -d'"' -f4 || true)"
+    FRONTEND_URL="$(printf '%s' "$api_json" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"https://[^"]+/dist\.zip"' | head -n 1 | cut -d'"' -f4 || true)"
+  fi
+  if [[ -z "$LATEST_FRONTEND_TAG" || -z "$FRONTEND_URL" ]]; then
+    effective_url="$(curl -fsSL --connect-timeout 10 --max-time 30 -o /dev/null -w '%{url_effective}' "https://github.com/${FRONTEND_REPO}/releases/latest" 2>/dev/null || true)"
+    if [[ "$effective_url" =~ /releases/tag/([^/?#]+) ]]; then
+      LATEST_FRONTEND_TAG="${BASH_REMATCH[1]}"
+      FRONTEND_URL="https://github.com/${FRONTEND_REPO}/releases/download/${LATEST_FRONTEND_TAG}/dist.zip"
+    fi
+  fi
+  [[ -n "$LATEST_FRONTEND_TAG" && -n "$FRONTEND_URL" ]] || die "无法获取前端最新版本信息，请检查网络"
+}
+
+download_artifacts() {
+  local target_bin="$1"
+  local target_frontend="$2"
+  local work_dir tmp_bin zip_file extract_dir src_frontend=""
+  work_dir="$(new_work_dir)"
+  tmp_bin="${work_dir}/sub-store.bundle.js"
+  zip_file="${work_dir}/dist.zip"
+  extract_dir="${work_dir}/frontend_extract"
+
+  log_info "下载后端: ${BACKEND_URL}..."
+  curl -fL --retry 2 --connect-timeout 15 --max-time 300 -o "$tmp_bin" "$BACKEND_URL" \
+    || die "下载 sub-store.bundle.js 失败"
+  [[ -s "$tmp_bin" ]] || die "下载的 sub-store.bundle.js 为空"
+  if command -v node >/dev/null 2>&1; then
+    node --check "$tmp_bin" >/dev/null 2>&1 || die "下载的 sub-store.bundle.js 语法校验失败"
+  fi
+  install -m 0644 -o root -g root "$tmp_bin" "$target_bin"
+
+  log_info "下载前端: ${FRONTEND_URL}..."
+  curl -fL --retry 2 --connect-timeout 15 --max-time 300 -o "$zip_file" "$FRONTEND_URL" \
+    || die "下载 frontend dist.zip 失败"
+  unzip -tq "$zip_file" >/dev/null 2>&1 || die "dist.zip 文件损坏"
+
+  mkdir -p "$extract_dir"
+  unzip -oq "$zip_file" -d "$extract_dir"
+  if [[ -f "${extract_dir}/index.html" ]]; then
+    src_frontend="$extract_dir"
+  elif [[ -f "${extract_dir}/dist/index.html" ]]; then
+    src_frontend="${extract_dir}/dist"
+  else
+    die "解压前端包后未找到 index.html"
+  fi
+
+  rm -rf "$target_frontend"
+  mkdir -p "$target_frontend"
+  cp -a "${src_frontend}/." "${target_frontend}/"
+  [[ -f "${target_frontend}/index.html" ]] || die "前端文件复制失败，未找到 index.html"
+  chown -R root:root "$target_frontend"
+  chmod -R a+rX "$target_frontend"
+
+  rm -rf "$work_dir"
+}
+
+write_env_file() {
+  local addr="${1:-$DEFAULT_ADDR}"
+  local port="${2:-$DEFAULT_PORT}"
+  local api_port="${3:-$DEFAULT_API_PORT}"
+  local api_path="$4"
+
+  cat > "$ENV_FILE" <<EOF
+# Sub-Store 环境变量配置（backup / restore 会完整保留本文件及自定义项）
+SUB_STORE_FRONTEND_HOST=${addr}
+SUB_STORE_FRONTEND_PORT=${port}
+SUB_STORE_BACKEND_API_HOST=127.0.0.1
+SUB_STORE_BACKEND_API_PORT=${api_port}
+SUB_STORE_FRONTEND_BACKEND_PATH=${api_path}
+SUB_STORE_FRONTEND_PATH=${FRONTEND_DIR}
+SUB_STORE_DATA_BASE_PATH=${DATA_DIR}
+EOF
+  chown root:"${APP_USER}" "$ENV_FILE"
+  chmod 0640 "$ENV_FILE"
+}
+
+write_systemd_unit() {
+  local node_bin
+  node_bin="$(command -v node)"
+
+  cat > "$SERVICE_FILE" <<EOF
+[Unit]
+Description=Sub-Store Subscription Manager
+Documentation=https://github.com/sub-store-org/Sub-Store
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${APP_USER}
+Group=${APP_USER}
+WorkingDirectory=${DATA_DIR}
+EnvironmentFile=${ENV_FILE}
+ExecStart=${node_bin} ${BIN_PATH}
+
+Restart=on-failure
+RestartSec=5s
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=${DATA_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chown root:root "$SERVICE_FILE"
+  chmod 0644 "$SERVICE_FILE"
+  systemctl daemon-reload
+}
+
+# ---------------- 1. 安装 ----------------
+
+do_install() {
+  local cli_addr="${1:-${LISTEN_ADDR:-${SUB_STORE_ADDR:-}}}"
+  local cli_port="${2:-${SUB_STORE_PORT:-}}"
+  local cli_api_port="${3:-${SUB_STORE_API_PORT:-}}"
+  local cli_api_path="${4:-${SUB_STORE_API_PATH:-}}"
+
+  if is_installed; then
+    log_warn "检测到 Sub-Store 已安装在 ${INSTALL_DIR}（后端: $(get_local_version backend)，前端: $(get_local_version frontend)）。"
+    log_warn "如需更新请使用 upgrade，如需重装请先执行 uninstall。"
+    return 0
+  fi
+
+  detect_arch >/dev/null
+  ensure_deps
+  ensure_node
+
+  local addr="$cli_addr" port="$cli_port" api_port="$cli_api_port" api_path="$cli_api_path" addr_opt=""
+
+  if [[ -n "$addr" ]]; then
+    validate_addr "$addr" || die "无效监听地址: ${addr}（仅支持 127.0.0.1 或 0.0.0.0）"
+  elif [[ -t 0 ]]; then
+    while true; do
+      read -r -p "请选择前端监听地址 [1=本地 127.0.0.1 (默认/反代推荐), 2=公网 0.0.0.0]: " addr_opt || true
+      case "${addr_opt:-1}" in
+        1|127.0.0.1) addr="127.0.0.1"; break ;;
+        2|0.0.0.0)   addr="0.0.0.0"; break ;;
+        *) log_warn "请输入 1 (127.0.0.1) 或 2 (0.0.0.0)" ;;
+      esac
+    done
+  else
+    addr="$DEFAULT_ADDR"
+  fi
+
+  if [[ -n "$port" ]]; then
+    validate_port "$port" || die "无效前端端口: ${port}（需为 1024-65535）"
+  elif [[ -t 0 ]]; then
+    while true; do
+      read -r -p "请输入前端监听端口 [默认 ${DEFAULT_PORT}]: " port || true
+      port="${port:-$DEFAULT_PORT}"
+      validate_port "$port" && break
+      log_warn "请输入 1024-65535 之间的有效端口号"
+    done
+  else
+    port="$DEFAULT_PORT"
+  fi
+
+  if [[ -n "$api_port" ]]; then
+    validate_port "$api_port" || die "无效后端内部端口: ${api_port}（需为 1024-65535）"
+    [[ "$api_port" != "$port" ]] || die "后端内部端口 (${api_port}) 不能与前端端口 (${port}) 相同"
+  elif [[ -t 0 ]]; then
+    local suggested_api_port="$DEFAULT_API_PORT"
+    [[ "$suggested_api_port" == "$port" ]] && suggested_api_port=$((port < 65535 ? port + 1 : port - 1))
+    while true; do
+      read -r -p "请输入后端内部端口（仅监听 127.0.0.1）[默认 ${suggested_api_port}]: " api_port || true
+      api_port="${api_port:-$suggested_api_port}"
+      if validate_port "$api_port" && [[ "$api_port" != "$port" ]]; then
+        break
+      fi
+      log_warn "请输入 1024-65535 之间且不同于前端端口 (${port}) 的有效端口号"
+    done
+  else
+    api_port="$DEFAULT_API_PORT"
+    [[ "$api_port" == "$port" ]] && api_port=$((port < 65535 ? port + 1 : port - 1))
+  fi
+
+  if [[ -n "$api_path" ]]; then
+    api_path="$(normalize_api_path "$api_path")"
+  elif [[ -t 0 ]]; then
+    local raw_path=""
+    read -r -p "请输入后端 API 密钥路径（直接回车自动生成随机路径）: " raw_path || true
+    if [[ -n "${raw_path// /}" ]]; then
+      api_path="$(normalize_api_path "$raw_path")"
+    else
+      api_path="/$(openssl rand -hex 12)"
+    fi
+  else
+    api_path="/$(openssl rand -hex 12)"
+  fi
+
+  fetch_latest_releases
+
+  if ! getent group "$APP_USER" >/dev/null 2>&1; then
+    groupadd --system "$APP_USER"
+  fi
+  if ! id -u "$APP_USER" >/dev/null 2>&1; then
+    useradd --system --no-create-home --home-dir /nonexistent --gid "$APP_USER" --shell /usr/sbin/nologin "$APP_USER"
+    log_info "已创建系统用户与同名组: ${APP_USER}"
+  fi
+
+  mkdir -p "$DATA_DIR"
+  chown root:root "$INSTALL_DIR"
+  chmod 0755 "$INSTALL_DIR"
+  chown -R "${APP_USER}:${APP_USER}" "$DATA_DIR"
+  chmod 0750 "$DATA_DIR"
+
+  download_artifacts "$BIN_PATH" "$FRONTEND_DIR"
+  save_local_version "$LATEST_BACKEND_TAG" "$LATEST_FRONTEND_TAG"
+  write_env_file "$addr" "$port" "$api_port" "$api_path"
+  write_systemd_unit
+  systemctl enable --now "$APP_NAME"
+
+  if wait_service_ready; then
+    local display_host="$addr"
+    [[ "$display_host" == "0.0.0.0" ]] && display_host="<服务器IP或域名>"
+    log_ok "Sub-Store 安装并启动成功！"
+    echo "  安装目录 : ${INSTALL_DIR}"
+    echo "  数据目录 : ${DATA_DIR}"
+    echo "  配置文件 : ${ENV_FILE}"
+    echo "  备份目录 : ${BACKUP_DIR}"
+    echo "  后端版本 : ${LATEST_BACKEND_TAG}"
+    echo "  前端版本 : ${LATEST_FRONTEND_TAG}"
+    echo "  Node.js  : $(node -v)"
+    echo "  前端监听 : http://${addr}:${port}"
+    echo "  后端内部 : http://127.0.0.1:${api_port}（仅本机回环，由前端代理）"
+    echo "  API 路径 : ${api_path}"
+    echo "  首次访问 : http://${display_host}:${port}/?api=http://${display_host}:${port}${api_path}"
+    echo "  反代提示 : 若配置 HTTPS 反代，只需转发至 http://127.0.0.1:${port}，"
+    echo "             访问地址为 https://域名/?api=https://域名${api_path}"
+    log_warn "请妥善保管 API 路径 ${api_path}，切勿泄露给他人。"
+  else
+    log_err "服务启动失败，最近日志："
+    journalctl -u "$APP_NAME" -n 30 --no-pager || true
+    exit 1
+  fi
+}
+
+# ---------------- 2. 检测版本 ----------------
+
+do_check() {
+  is_installed || die "未检测到已安装的 Sub-Store"
+  local local_be local_fe addr port api_port api_path node_ver
+  local_be="$(get_local_version backend)"
+  local_fe="$(get_local_version frontend)"
+  addr="$(get_env_val "SUB_STORE_FRONTEND_HOST" "$DEFAULT_ADDR")"
+  port="$(get_env_val "SUB_STORE_FRONTEND_PORT" "$DEFAULT_PORT")"
+  api_port="$(get_env_val "SUB_STORE_BACKEND_API_PORT" "$DEFAULT_API_PORT")"
+  api_path="$(get_env_val "SUB_STORE_FRONTEND_BACKEND_PATH" "")"
+  node_ver="$(node -v 2>/dev/null || echo '未安装')"
+  fetch_latest_releases
+
+  echo "----------------------------------------"
+  echo "后端版本 : ${local_be:-unknown} -> 最新: ${LATEST_BACKEND_TAG}"
+  echo "前端版本 : ${local_fe:-unknown} -> 最新: ${LATEST_FRONTEND_TAG}"
+  echo "Node.js  : ${node_ver}"
+  echo "运行状态 : $(systemctl is-active "$APP_NAME" 2>/dev/null || echo 'inactive')"
+  echo "配置文件 : ${ENV_FILE}"
+  echo "前端监听 : ${addr}:${port}"
+  echo "后端内部 : 127.0.0.1:${api_port}"
+  echo "API 路径 : ${api_path:-未设置}"
+  echo "----------------------------------------"
+  if [[ "$local_be" == "$LATEST_BACKEND_TAG" && "$local_fe" == "$LATEST_FRONTEND_TAG" ]]; then
+    log_ok "当前前后端均已是最新版本。"
+  else
+    log_warn "可运行升级命令: sudo bash $0 upgrade"
+  fi
+}
+
+# ---------------- 3. 备份 ----------------
+
+list_backup_files() {
+  [[ -d "$BACKUP_DIR" ]] || return 0
+  ls -1t "${BACKUP_DIR}"/sub-store-backup-*-*.tar.gz 2>/dev/null || true
+}
+
+prune_old_backups() {
+  [[ "$BACKUP_KEEP_COUNT" =~ ^[0-9]+$ ]] && (( BACKUP_KEEP_COUNT > 0 )) || return 0
+  local files=() f i
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && files+=("$f")
+  done < <(list_backup_files)
+
+  if (( ${#files[@]} > BACKUP_KEEP_COUNT )); then
+    for (( i = BACKUP_KEEP_COUNT; i < ${#files[@]}; i++ )); do
+      rm -f "${files[$i]}"
+    done
+    log_info "已清理过期备份（保留最近 ${BACKUP_KEEP_COUNT} 份）"
+  fi
+}
+
+create_backup() {
+  local restart_after="${1:-1}"
+  local allow_empty="${2:-0}"
+
+  local base_name rel_items=()
+  base_name="$(basename "$INSTALL_DIR")"
+  [[ -d "$DATA_DIR" ]] && rel_items+=("${base_name}/data")
+  [[ -f "$ENV_FILE" ]] && rel_items+=("${base_name}/sub-store.env")
+
+  if [[ "$allow_empty" != "1" ]]; then
+    [[ -d "$DATA_DIR" ]] || die "未找到可备份的数据目录: ${DATA_DIR}"
+    [[ -f "$ENV_FILE" ]] || die "未找到可备份的环境配置文件: ${ENV_FILE}"
+  elif (( ${#rel_items[@]} == 0 )); then
+    log_info "未检测到现有数据或配置文件，跳过备份。"
+    return 0
+  fi
+
+  ensure_deps
+  mkdir -p "$BACKUP_DIR"
+  chmod 0700 "$BACKUP_DIR"
+
+  local ts ver backup_file was_active=0
+  ts="$(date +%Y%m%d-%H%M%S)"
+  ver="$(get_local_version backend)"
+  ver="${ver//[^A-Za-z0-9._-]/}"
+  if [[ -z "$ver" ]]; then
+    ver="unknown"
+  elif [[ "$ver" != v* ]]; then
+    ver="v${ver}"
+  fi
+  backup_file="${BACKUP_DIR}/sub-store-backup-${ver}-${ts}.tar.gz"
+
+  if systemctl is-active --quiet "$APP_NAME"; then
+    was_active=1
+    log_info "暂停 Sub-Store 服务以执行一致性备份..."
+    systemctl stop "$APP_NAME"
+  fi
+
+  if ! tar -czf "$backup_file" -C "$(dirname "$INSTALL_DIR")" "${rel_items[@]}"; then
+    rm -f "$backup_file"
+    (( was_active == 1 )) && { systemctl start "$APP_NAME" || true; }
+    die "打包备份失败，请检查磁盘空间"
+  fi
+  chmod 0600 "$backup_file"
+
+  if ! tar -tzf "$backup_file" >/dev/null 2>&1; then
+    rm -f "$backup_file"
+    (( was_active == 1 )) && { systemctl start "$APP_NAME" || true; }
+    die "备份压缩包完整性校验失败"
+  fi
+
+  LAST_BACKUP_FILE="$backup_file"
+  log_ok "备份完成: ${backup_file} ($(du -h "$backup_file" | awk '{print $1}'))"
+
+  if (( restart_after == 1 && was_active == 1 )); then
+    systemctl start "$APP_NAME"
+    wait_service_ready || die "备份后重启服务异常，请检查: journalctl -u ${APP_NAME} -n 30 --no-pager"
+  fi
+}
+
+do_backup() {
+  is_installed || die "未检测到已安装的 Sub-Store"
+  create_backup 1
+  prune_old_backups
+}
+
+# ---------------- 4. 升级 ----------------
+
+do_upgrade() {
+  local force="${1:-}"
+  is_installed || die "未检测到已安装的 Sub-Store，请先安装"
+
+  ensure_deps
+  ensure_node
+
+  local local_be local_fe
+  local_be="$(get_local_version backend)"
+  local_fe="$(get_local_version frontend)"
+  fetch_latest_releases
+
+  log_info "后端版本: ${local_be:-unknown} -> 最新: ${LATEST_BACKEND_TAG}"
+  log_info "前端版本: ${local_fe:-unknown} -> 最新: ${LATEST_FRONTEND_TAG}"
+
+  if [[ "$local_be" == "$LATEST_BACKEND_TAG" && "$local_fe" == "$LATEST_FRONTEND_TAG" && "$force" != "--force" ]]; then
+    if [[ -t 0 ]]; then
+      local ans=""
+      read -r -p "当前前后端均已是最新版本，是否强制重新下载覆盖？[y/N]: " ans
+      [[ "${ans,,}" == "y" ]] || return 0
+    else
+      log_ok "当前已是最新版本，无需升级。"
+      return 0
+    fi
+  fi
+
+  local tmp_dir new_bin new_frontend rollback_dir
+  tmp_dir="$(new_work_dir)"
+  new_bin="${tmp_dir}/sub-store.bundle.js.new"
+  new_frontend="${tmp_dir}/frontend.new"
+  rollback_dir="${tmp_dir}/rollback"
+
+  download_artifacts "$new_bin" "$new_frontend"
+
+  log_info "升级前自动执行停服备份..."
+  create_backup 0 1
+  if systemctl is-active --quiet "$APP_NAME"; then
+    systemctl stop "$APP_NAME"
+  fi
+
+  mkdir -p "$rollback_dir"
+  [[ -f "$BIN_PATH" ]] && cp -a "$BIN_PATH" "${rollback_dir}/sub-store.bundle.js"
+  [[ -d "$FRONTEND_DIR" ]] && cp -a "$FRONTEND_DIR" "${rollback_dir}/frontend"
+  [[ -f "$VERSION_FILE" ]] && cp -a "$VERSION_FILE" "${rollback_dir}/.version"
+
+  install -m 0644 -o root -g root "$new_bin" "$BIN_PATH"
+  rm -rf "$FRONTEND_DIR"
+  cp -a "$new_frontend" "$FRONTEND_DIR"
+  chown -R root:root "$FRONTEND_DIR"
+  chmod -R a+rX "$FRONTEND_DIR"
+  save_local_version "$LATEST_BACKEND_TAG" "$LATEST_FRONTEND_TAG"
+  write_systemd_unit
+
+  systemctl start "$APP_NAME"
+
+  if wait_service_ready; then
+    prune_old_backups
+    log_ok "升级成功！后端: $(get_local_version backend)，前端: $(get_local_version frontend)"
+  else
+    log_err "新版本启动失败，正在自动回滚..."
+    journalctl -u "$APP_NAME" -n 25 --no-pager || true
+    systemctl stop "$APP_NAME" 2>/dev/null || true
+
+    [[ -f "${rollback_dir}/sub-store.bundle.js" ]] && install -m 0644 -o root -g root "${rollback_dir}/sub-store.bundle.js" "$BIN_PATH"
+    if [[ -d "${rollback_dir}/frontend" ]]; then
+      rm -rf "$FRONTEND_DIR"
+      cp -a "${rollback_dir}/frontend" "$FRONTEND_DIR"
+      chown -R root:root "$FRONTEND_DIR"
+      chmod -R a+rX "$FRONTEND_DIR"
+    fi
+    if [[ -f "${rollback_dir}/.version" ]]; then
+      cp -a "${rollback_dir}/.version" "$VERSION_FILE"
+    else
+      rm -f "$VERSION_FILE"
+    fi
+    write_systemd_unit
+    if [[ -n "$LAST_BACKUP_FILE" && -f "$LAST_BACKUP_FILE" ]]; then
+      find "$DATA_DIR" -mindepth 1 -delete
+      tar -xzpf "$LAST_BACKUP_FILE" --no-same-owner -C "$(dirname "$INSTALL_DIR")"
+      chown -R "${APP_USER}:${APP_USER}" "$DATA_DIR"
+      chmod 0750 "$DATA_DIR"
+      [[ -f "$ENV_FILE" ]] && { chown root:"${APP_USER}" "$ENV_FILE"; chmod 0640 "$ENV_FILE"; }
+    fi
+    systemctl start "$APP_NAME" || true
+    die "升级失败，已回滚至旧版本与升级前数据。"
+  fi
+}
+
+# ---------------- 5. 恢复备份 ----------------
+
+do_restore() {
+  is_installed || die "未检测到已安装的 Sub-Store，请先执行 install 安装基础程序后再恢复数据"
+  ensure_deps
+
+  local archive="" force_yes=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      -y|--yes) force_yes=1 ;;
+      --latest)
+        archive="$(list_backup_files | head -n 1 || true)"
+        [[ -n "$archive" ]] || die "在 ${BACKUP_DIR} 下未找到任何备份文件"
+        ;;
+      "") ;;
+      -*) die "未知 restore 参数: ${arg}" ;;
+      *)
+        [[ -z "$archive" ]] || die "restore 仅接受一个备份文件参数"
+        archive="$arg"
+        ;;
+    esac
+  done
+
+  if [[ -z "$archive" ]]; then
+    [[ -t 0 ]] || die "非交互环境恢复请指定备份文件（或 --latest）并附加 -y"
+    local backups=() f idx=1 choice
+    while IFS= read -r f; do
+      [[ -n "$f" ]] && backups+=("$f")
+    done < <(list_backup_files)
+
+    if (( ${#backups[@]} > 0 )); then
+      echo "在 ${BACKUP_DIR} 中找到以下备份："
+      for f in "${backups[@]}"; do
+        printf '  [%d] %s (%s)\n' "$idx" "$(basename "$f")" "$(du -h "$f" | awk '{print $1}')"
+        idx=$((idx + 1))
+      done
+      echo "  [0] 手动输入其他路径的 .tar.gz 备份文件"
+      read -r -p "请选择编号 [1-${#backups[@]}, 或 0]: " choice
+      if [[ "$choice" == "0" ]]; then
+        read -r -p "请输入备份文件完整路径: " archive
+      elif [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#backups[@]} )); then
+        archive="${backups[$((choice - 1))]}"
+      else
+        die "无效选择"
+      fi
+    else
+      log_warn "${BACKUP_DIR} 中暂无本地备份。"
+      read -r -p "请输入备份文件完整路径（.tar.gz）: " archive
+    fi
+  fi
+
+  if [[ ! -f "$archive" && "$archive" != */* && -f "${BACKUP_DIR}/${archive}" ]]; then
+    archive="${BACKUP_DIR}/${archive}"
+  fi
+  [[ -f "$archive" ]] || die "备份文件不存在: ${archive}"
+
+  local entries
+  entries="$(tar -tzf "$archive" 2>/dev/null)" || die "备份文件损坏或不是有效 tar.gz: ${archive}"
+  if grep -qE '(^/|(^|/)\.\.(/|$))' <<< "$entries"; then
+    die "备份归档包含不安全路径，已拒绝恢复"
+  fi
+
+  local tmp_dir restore_dir restored_data restored_env
+  tmp_dir="$(new_work_dir)"
+  restore_dir="${tmp_dir}/restore"
+  mkdir -p "$restore_dir"
+  tar -xzpf "$archive" --no-same-owner -C "$restore_dir" || die "解压备份失败"
+
+  restored_data="${restore_dir}/sub-store/data"
+  restored_env="${restore_dir}/sub-store/sub-store.env"
+  [[ -d "$restored_data" ]] || die "无效的备份包：未找到 sub-store/data 目录"
+  [[ -f "$restored_env" ]] || die "无效的备份包：未找到 sub-store/sub-store.env"
+
+  local b_addr b_port b_api_port b_api_path
+  b_addr="$(get_env_val "SUB_STORE_FRONTEND_HOST" "$DEFAULT_ADDR" "$restored_env")"
+  b_port="$(get_env_val "SUB_STORE_FRONTEND_PORT" "$DEFAULT_PORT" "$restored_env")"
+  b_api_port="$(get_env_val "SUB_STORE_BACKEND_API_PORT" "$DEFAULT_API_PORT" "$restored_env")"
+  b_api_path="$(get_env_val "SUB_STORE_FRONTEND_BACKEND_PATH" "" "$restored_env")"
+
+  validate_addr "$b_addr" || die "备份配置中的前端监听地址无效: ${b_addr}"
+  validate_port "$b_port" || die "备份配置中的前端端口无效: ${b_port}"
+  validate_port "$b_api_port" || die "备份配置中的后端内部端口无效: ${b_api_port}"
+  [[ "$b_api_port" != "$b_port" ]] || die "备份配置中的后端端口 (${b_api_port}) 不能与前端端口 (${b_port}) 相同"
+  b_api_path="$(normalize_api_path "$b_api_path")"
+  [[ -n "$b_api_path" ]] || die "备份配置中的 API 路径为空或无效"
+
+  if (( force_yes == 0 )); then
+    [[ -t 0 ]] || die "非交互环境恢复请附加 -y 或 --yes"
+    echo "备份包含数据与环境配置（监听 ${b_addr}:${b_port}，API 路径 ${b_api_path}）"
+    local confirm=""
+    read -r -p "确认用 ${archive} 覆盖当前 Sub-Store 数据与配置？输入 YES 继续: " confirm
+    [[ "$confirm" == "YES" ]] || { log_info "已取消恢复"; return 0; }
+  fi
+
+  log_info "停止 Sub-Store 服务..."
+  if systemctl is-active --quiet "$APP_NAME"; then
+    systemctl stop "$APP_NAME"
+  fi
+
+  mkdir -p "$DATA_DIR"
+  find "$DATA_DIR" -mindepth 1 -delete
+  cp -a "${restored_data}/." "${DATA_DIR}/"
+  chown -R "${APP_USER}:${APP_USER}" "$DATA_DIR"
+  chmod 0750 "$DATA_DIR"
+
+  cp -a "$restored_env" "$ENV_FILE"
+  chown root:"${APP_USER}" "$ENV_FILE"
+  chmod 0640 "$ENV_FILE"
+
+  log_info "已恢复数据与 sub-store.env（监听 ${b_addr}:${b_port}，API 路径 ${b_api_path}）"
+
+  systemctl start "$APP_NAME"
+  if wait_service_ready; then
+    log_ok "备份恢复并启动成功！"
+  else
+    log_err "恢复后服务启动失败，最近日志："
+    journalctl -u "$APP_NAME" -n 30 --no-pager || true
+    exit 1
+  fi
+}
+
+# ---------------- 6. 卸载 ----------------
+
+do_uninstall() {
+  local force="${1:-}"
+  if ! is_installed \
+    && [[ ! -d "$INSTALL_DIR" ]] \
+    && [[ ! -f "$SERVICE_FILE" ]] \
+    && [[ ! -d "${SERVICE_FILE}.d" ]] \
+    && ! id -u "$APP_USER" >/dev/null 2>&1 \
+    && ! getent group "$APP_USER" >/dev/null 2>&1; then
+    log_warn "系统上未检测到 Sub-Store 安装或残留。"
+    return 0
+  fi
+
+  log_warn "即将彻底卸载并移除以下内容："
+  echo "  1. systemd 服务：${SERVICE_FILE}"
+  echo "  2. 安装与全部数据目录：${INSTALL_DIR}"
+  echo "  3. 系统用户与同名用户组：${APP_USER}"
+  echo "  * 卸载前将自动备份现有数据至 ${BACKUP_DIR}，且备份目录保留不删除。"
+  echo "  * 系统 Node.js 运行环境将被保留，不予卸载。"
+
+  if [[ "$force" != "-y" && "$force" != "--yes" ]]; then
+    [[ -t 0 ]] || die "非交互环境卸载请附加 -y 或 --yes"
+    local confirm=""
+    read -r -p "确认彻底卸载请输入 YES: " confirm
+    [[ "$confirm" == "YES" ]] || { log_info "已取消卸载"; return 0; }
+  fi
+
+  log_info "执行卸载前自动备份..."
+  create_backup 0 1
+
+  systemctl disable --now "$APP_NAME" 2>/dev/null || true
+  if [[ -f "$SERVICE_FILE" || -d "${SERVICE_FILE}.d" ]]; then
+    rm -rf "$SERVICE_FILE" "${SERVICE_FILE}.d"
+  fi
+  systemctl daemon-reload
+  systemctl reset-failed "$APP_NAME" 2>/dev/null || true
+
+  if [[ -d "$INSTALL_DIR" ]]; then
+    rm -rf "$INSTALL_DIR"
+    log_info "已彻底删除目录: ${INSTALL_DIR}"
+  fi
+
+  cleanup_tmp
+  rm -rf /var/tmp/sub-store-mgr.* 2>/dev/null || true
+
+  local has_warn=0
+  if id -u "$APP_USER" >/dev/null 2>&1; then
+    if userdel "$APP_USER" 2>/dev/null || ! id -u "$APP_USER" >/dev/null 2>&1; then
+      log_info "已删除系统用户: ${APP_USER}"
+    else
+      log_warn "删除系统用户 ${APP_USER} 失败（可能仍有残留进程占用，请运行 ps -u ${APP_USER} 排查）"
+      has_warn=1
+    fi
+  fi
+
+  if getent group "$APP_USER" >/dev/null 2>&1; then
+    if groupdel "$APP_USER" 2>/dev/null || ! getent group "$APP_USER" >/dev/null 2>&1; then
+      log_info "已删除同名用户组: ${APP_USER}"
+    else
+      log_warn "删除用户组 ${APP_USER} 失败（请手动检查 /etc/passwd 与 /etc/group）"
+      has_warn=1
+    fi
+  fi
+
+  if (( has_warn == 1 )); then
+    log_warn "Sub-Store 核心文件与服务已移除，但存在上述未清理项，请按提示排查。"
+    exit 1
+  fi
+
+  log_ok "Sub-Store 卸载完成（备份目录 ${BACKUP_DIR} 已保留）。"
+}
+
+# ---------------- 交互菜单与入口 ----------------
+
+show_menu() {
+  [[ -t 0 ]] || die "非交互环境请显式传入子命令（运行 --help 查看用法）"
+  while true; do
+    echo
+    echo "=========================================="
+    echo "   Sub-Store 原生 Node.js 管理脚本"
+    echo "=========================================="
+    echo "  1) 一键安装"
+    echo "  2) 检测版本与状态"
+    echo "  3) 升级到最新版"
+    echo "  4) 立即备份数据"
+    echo "  5) 从备份恢复"
+    echo "  6) 查看实时日志 (Ctrl+C 退出)"
+    echo "  7) 卸载 Sub-Store"
+    echo "  0) 退出"
+    echo "=========================================="
+    local opt=""
+    read -r -p "请选择操作 [0-7]: " opt || break
+    case "$opt" in
+      1) do_install ;;
+      2) do_check ;;
+      3) do_upgrade ;;
+      4) do_backup ;;
+      5) do_restore ;;
+      6) journalctl -u "$APP_NAME" -f --no-pager || true ;;
+      7) do_uninstall ;;
+      0) exit 0 ;;
+      *) log_warn "无效选项: ${opt}" ;;
+    esac
+  done
+}
+
+usage() {
+  cat <<EOF
+用法: sudo bash $0 [命令] [选项]
+
+命令:
+  install [选项]                安装 Sub-Store（前端默认监听 ${DEFAULT_ADDR}:${DEFAULT_PORT}，后端仅本机 ${DEFAULT_API_PORT}）
+    --addr ADDR                 前端监听地址（127.0.0.1 或 0.0.0.0）
+    --port PORT                 前端监听端口（1024-65535，默认 ${DEFAULT_PORT}）
+    --api-port PORT             后端内部端口（1024-65535，默认 ${DEFAULT_API_PORT}）
+    --api-path PATH             后端 API 密钥路径（缺省自动生成随机路径）
+  check | version               检测本地前后端版本与最新版本
+  upgrade [--force]             自动备份并升级前后端（失败自动回滚）
+  backup                        停服一致性备份（打包 data 与 sub-store.env，默认保留最近 ${BACKUP_KEEP_COUNT} 份）
+  restore [FILE|--latest] [-y]  从备份恢复 data 与 sub-store.env
+  uninstall [-y|--yes]          自动备份后彻底卸载（保留 ${BACKUP_DIR}）
+EOF
+}
+
+main() {
+  require_root "$@"
+  require_systemd
+  case "${1:-}" in
+    "") show_menu ;;
+    install)
+      shift
+      local addr_arg="" port_arg="" api_port_arg="" api_path_arg=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --addr)
+            [[ $# -ge 2 ]] || die "--addr 需要提供地址参数 (127.0.0.1 或 0.0.0.0)"
+            addr_arg="$2"
+            shift 2
+            ;;
+          --addr=*)
+            addr_arg="${1#*=}"
+            shift
+            ;;
+          --port)
+            [[ $# -ge 2 ]] || die "--port 需要提供端口参数"
+            port_arg="$2"
+            shift 2
+            ;;
+          --port=*)
+            port_arg="${1#*=}"
+            shift
+            ;;
+          --api-port)
+            [[ $# -ge 2 ]] || die "--api-port 需要提供后端端口参数"
+            api_port_arg="$2"
+            shift 2
+            ;;
+          --api-port=*)
+            api_port_arg="${1#*=}"
+            shift
+            ;;
+          --api-path)
+            [[ $# -ge 2 ]] || die "--api-path 需要提供路径参数"
+            api_path_arg="$2"
+            shift 2
+            ;;
+          --api-path=*)
+            api_path_arg="${1#*=}"
+            shift
+            ;;
+          *)
+            die "未知 install 参数: $1"
+            ;;
+        esac
+      done
+      do_install "$addr_arg" "$port_arg" "$api_port_arg" "$api_path_arg"
+      ;;
+    check|version)   do_check ;;
+    upgrade|update)  do_upgrade "${2:-}" ;;
+    backup)          do_backup ;;
+    restore)         shift; do_restore "$@" ;;
+    uninstall)       do_uninstall "${2:-}" ;;
+    -h|--help|help)  usage ;;
+    *)               usage; exit 1 ;;
+  esac
+}
+
+main "$@"
