@@ -17,6 +17,9 @@ VERSION_FILE="${INSTALL_DIR}/.version"
 SERVICE_FILE="/etc/systemd/system/${APP_NAME}.service"
 BACKUP_DIR="/root/backups/sub-store"
 BACKUP_KEEP_COUNT="${BACKUP_KEEP_COUNT:-7}"
+CLI_NAME="sub-store-ctl"
+CLI_PATH="/usr/local/bin/${CLI_NAME}"
+SCRIPT_URL="https://raw.githubusercontent.com/wlmxenl/net_tools/main/scripts/sub-store/sub-store-ctl.sh"
 
 DEFAULT_ADDR="127.0.0.1"
 DEFAULT_PORT="3000"
@@ -60,6 +63,29 @@ new_work_dir() {
     chmod 0700 "$TMP_DIR"
   fi
   mktemp -d "${TMP_DIR}/work.XXXXXX"
+}
+
+install_cli_shortcut() {
+  local src="${BASH_SOURCE[0]:-}" tmp_cli=""
+  mkdir -p "$(dirname "$CLI_PATH")"
+
+  if [[ -n "$src" && -f "$src" && -s "$src" ]]; then
+    if [[ "$src" -ef "$CLI_PATH" ]]; then
+      chmod 0755 "$CLI_PATH"
+      return 0
+    fi
+    install -m 0755 -o root -g root "$src" "$CLI_PATH"
+    return 0
+  fi
+
+  tmp_cli="$(new_work_dir)/${CLI_NAME}"
+  if curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 -o "$tmp_cli" "$SCRIPT_URL" 2>/dev/null \
+    && [[ -s "$tmp_cli" ]] \
+    && bash -n "$tmp_cli" >/dev/null 2>&1; then
+    install -m 0755 -o root -g root "$tmp_cli" "$CLI_PATH"
+  else
+    log_warn "未能自动写入全局命令 ${CLI_PATH}（不影响服务运行），可手动将脚本复制至该路径"
+  fi
 }
 
 # ---------------- 基础检查 ----------------
@@ -452,6 +478,7 @@ do_install() {
   systemctl enable --now "$APP_NAME"
 
   if wait_service_ready; then
+    install_cli_shortcut
     local display_host="$addr"
     [[ "$display_host" == "0.0.0.0" ]] && display_host="<服务器IP或域名>"
     log_ok "Sub-Store 安装并启动成功！"
@@ -459,6 +486,7 @@ do_install() {
     echo "  数据目录 : ${DATA_DIR}"
     echo "  配置文件 : ${ENV_FILE}"
     echo "  备份目录 : ${BACKUP_DIR}"
+    [[ -x "$CLI_PATH" ]] && echo "  快捷命令 : ${CLI_NAME} (${CLI_PATH})"
     echo "  后端版本 : ${LATEST_BACKEND_TAG}"
     echo "  前端版本 : ${LATEST_FRONTEND_TAG}"
     echo "  Node.js  : $(node -v)"
@@ -503,7 +531,11 @@ do_check() {
   if [[ "$local_be" == "$LATEST_BACKEND_TAG" && "$local_fe" == "$LATEST_FRONTEND_TAG" ]]; then
     log_ok "当前前后端均已是最新版本。"
   else
-    log_warn "可运行升级命令: sudo bash $0 upgrade"
+    if [[ -x "$CLI_PATH" ]]; then
+      log_warn "可运行升级命令: sudo ${CLI_NAME} upgrade"
+    else
+      log_warn "可运行升级命令: sudo bash $0 upgrade"
+    fi
   fi
 }
 
@@ -814,6 +846,7 @@ do_uninstall() {
     && [[ ! -d "$INSTALL_DIR" ]] \
     && [[ ! -f "$SERVICE_FILE" ]] \
     && [[ ! -d "${SERVICE_FILE}.d" ]] \
+    && [[ ! -f "$CLI_PATH" ]] \
     && ! id -u "$APP_USER" >/dev/null 2>&1 \
     && ! getent group "$APP_USER" >/dev/null 2>&1; then
     log_warn "系统上未检测到 Sub-Store 安装或残留。"
@@ -824,6 +857,7 @@ do_uninstall() {
   echo "  1. systemd 服务：${SERVICE_FILE}"
   echo "  2. 安装与全部数据目录：${INSTALL_DIR}"
   echo "  3. 系统用户与同名用户组：${APP_USER}"
+  echo "  4. 全局快捷命令：${CLI_PATH}"
   echo "  * 卸载前将自动备份现有数据至 ${BACKUP_DIR}，且备份目录保留不删除。"
   echo "  * 系统 Node.js 运行环境将被保留，不予卸载。"
 
@@ -851,6 +885,11 @@ do_uninstall() {
 
   cleanup_tmp
   rm -rf /var/tmp/sub-store-mgr.* 2>/dev/null || true
+
+  if [[ -f "$CLI_PATH" ]]; then
+    rm -f "$CLI_PATH"
+    log_info "已删除全局快捷命令: ${CLI_PATH}"
+  fi
 
   local has_warn=0
   if id -u "$APP_USER" >/dev/null 2>&1; then

@@ -19,6 +19,9 @@ SERVICE_USER="vaultwarden"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 DEFAULT_ADDR="127.0.0.1"
 DEFAULT_PORT="8000"
+CLI_NAME="vaultwarden-ctl"
+CLI_PATH="/usr/local/bin/${CLI_NAME}"
+SCRIPT_URL="https://raw.githubusercontent.com/wlmxenl/net_tools/main/scripts/vaultwarden/vaultwarden-ctl.sh"
 
 GITHUB_REPO="dani-garcia/vaultwarden"
 DOCKER_IMAGE="vaultwarden/server"
@@ -54,6 +57,29 @@ new_work_dir() {
     chmod 0700 "$TMP_DIR"
   fi
   mktemp -d "${TMP_DIR}/work.XXXXXX"
+}
+
+install_cli_shortcut() {
+  local src="${BASH_SOURCE[0]:-}" tmp_cli=""
+  mkdir -p "$(dirname "$CLI_PATH")"
+
+  if [[ -n "$src" && -f "$src" && -s "$src" ]]; then
+    if [[ "$src" -ef "$CLI_PATH" ]]; then
+      chmod 0755 "$CLI_PATH"
+      return 0
+    fi
+    install -m 0755 -o root -g root "$src" "$CLI_PATH"
+    return 0
+  fi
+
+  tmp_cli="$(new_work_dir)/${CLI_NAME}"
+  if curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 -o "$tmp_cli" "$SCRIPT_URL" 2>/dev/null \
+    && [[ -s "$tmp_cli" ]] \
+    && bash -n "$tmp_cli" >/dev/null 2>&1; then
+    install -m 0755 -o root -g root "$tmp_cli" "$CLI_PATH"
+  else
+    log_warn "未能自动写入全局命令 ${CLI_PATH}（不影响服务运行），可手动将脚本复制至该路径"
+  fi
 }
 
 # ---------------- 基础检查 ----------------
@@ -320,6 +346,7 @@ EOF
   systemctl enable --now "$SERVICE_NAME"
 
   if wait_service_ready; then
+    install_cli_shortcut
     local host_only="${domain#https://}"
     host_only="${host_only#http://}"
     echo
@@ -328,6 +355,7 @@ EOF
     echo "部署目录 : ${BASE_DIR}"
     echo "配置文件 : ${ENV_FILE}"
     echo "监听地址 : ${addr}:${port}"
+    [[ -x "$CLI_PATH" ]] && echo "快捷命令 : ${CLI_NAME} (${CLI_PATH})"
     echo
     echo "Caddy 反代配置示例（直接追加到 /etc/caddy/Caddyfile）："
     echo "  ${host_only} {"
@@ -633,6 +661,7 @@ do_uninstall() {
     && [[ ! -d "$BASE_DIR" ]] \
     && [[ ! -f "$SERVICE_FILE" ]] \
     && [[ ! -d "${SERVICE_FILE}.d" ]] \
+    && [[ ! -f "$CLI_PATH" ]] \
     && ! id -u "$SERVICE_USER" >/dev/null 2>&1 \
     && ! getent group "$SERVICE_USER" >/dev/null 2>&1; then
     log_warn "系统上未检测到 Vaultwarden 安装或残留。"
@@ -644,6 +673,7 @@ do_uninstall() {
   echo "  1. systemd 服务：${SERVICE_FILE}"
   echo "  2. 安装与全部数据目录：${BASE_DIR}"
   echo "  3. 系统用户与同名用户组：${SERVICE_USER}"
+  echo "  4. 全局快捷命令：${CLI_PATH}"
   echo "  * 卸载前将自动备份现有数据至 ${BACKUP_DIR}，且备份目录保留不删除。"
   read -r -p "确认卸载请输入 UNINSTALL: " confirm
   [[ "$confirm" == "UNINSTALL" ]] || { log_info "已取消卸载"; return 0; }
@@ -666,6 +696,11 @@ do_uninstall() {
 
   cleanup_tmp
   rm -rf /var/tmp/vw-mgr.* 2>/dev/null || true
+
+  if [[ -f "$CLI_PATH" ]]; then
+    rm -f "$CLI_PATH"
+    log_info "已删除全局快捷命令: ${CLI_PATH}"
+  fi
 
   local has_warn=0
   if id -u "$SERVICE_USER" >/dev/null 2>&1; then

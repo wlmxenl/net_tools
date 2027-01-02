@@ -31,6 +31,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/wlmxenl/net_tools/main/scrip
 | 前端监听 | 默认 `127.0.0.1:3000`（安装时可选公网 `0.0.0.0` 及自定义端口） |
 | 后端内部监听 | 固定 `127.0.0.1:3001`（由前端按 API 密钥路径代理，不直接暴露公网） |
 | 备份目录 | `/root/backups/sub-store`（文件名 `sub-store-backup-<版本>-<时间>.tar.gz`，默认保留最近 7 份） |
+| 全局命令 | `/usr/local/bin/sub-store-ctl`（`install` 成功后自动安装，`uninstall` 时自动移除） |
 | 运行用户 | `sub-store`（系统用户） |
 
 ## 子命令
@@ -42,12 +43,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/wlmxenl/net_tools/main/scrip
 | 子命令 | 说明 |
 | --- | --- |
 | （无参数） | 进入循环交互菜单（1 安装 / 2 检测版本 / 3 升级 / 4 备份 / 5 恢复 / 6 实时日志 / 7 卸载 / 0 退出） |
-| `install [选项]` | 安装 Sub-Store（前端默认 `127.0.0.1:3000`，后端默认 `127.0.0.1:3001`，API 路径缺省随机生成） |
+| `install [选项]` | 安装 Sub-Store（前端默认 `127.0.0.1:3000`，后端默认 `127.0.0.1:3001`，API 路径缺省随机生成），成功后自动注册 `/usr/local/bin/sub-store-ctl` |
 | `check`、`version` | 检测本地前后端版本与 GitHub 最新版本，不执行升级 |
 | `upgrade [--force]` | 升级前后端到最新版（别名 `update`）；升级前自动检查 Node.js 并停服备份，启动失败自动回滚 |
 | `backup` | 停服做一致性备份（打包 `data/` 与 `sub-store.env`），完成后自动重启服务并清理过期备份 |
 | `restore [FILE\|--latest] [-y\|--yes]` | 从备份归档恢复 `data/` 与 `sub-store.env`；不传文件参数时交互选择 |
-| `uninstall [-y\|--yes]` | 自动备份现有数据后彻底卸载（删除服务、`/opt/sub-store`、临时文件与 `sub-store` 用户及同名组），保留 `/root/backups/sub-store` 与系统 Node.js |
+| `uninstall [-y\|--yes]` | 自动备份现有数据后彻底卸载（删除服务、`/opt/sub-store`、`/usr/local/bin/sub-store-ctl`、临时文件与 `sub-store` 用户及同名组），保留 `/root/backups/sub-store` 与系统 Node.js |
 | `-h`、`--help`、`help` | 显示用法 |
 
 ## 常用示例
@@ -62,10 +63,10 @@ bash sub-store-ctl.sh install
 # 通过参数直接安装
 bash sub-store-ctl.sh install --addr 127.0.0.1 --port 3000 --api-port 3001 --api-path /mySecretPath
 
-# 检测版本 / 升级
-bash sub-store-ctl.sh check
-bash sub-store-ctl.sh upgrade
-bash sub-store-ctl.sh upgrade --force   # 已是最新版时跳过询问强制重新覆盖
+# 检测版本 / 升级（安装完成后可直接用全局命令 sub-store-ctl）
+sub-store-ctl check
+sub-store-ctl upgrade
+sub-store-ctl upgrade --force   # 已是最新版时跳过询问强制重新覆盖
 
 # 备份与恢复
 bash sub-store-ctl.sh backup
