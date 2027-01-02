@@ -23,13 +23,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/wlmxenl/net_tools/main/scrip
 | --- | --- |
 | 安装目录 | `/opt/sub-store` |
 | 后端程序 | `/opt/sub-store/sub-store.bundle.js` |
-| 前端静态文件 | `/opt/sub-store/frontend` |
+| 前端静态文件 | `/opt/sub-store/frontend`（仅启用 `--with-frontend` 时下载与托管） |
 | 数据目录 | `/opt/sub-store/data` |
 | 环境配置 | `/opt/sub-store/sub-store.env` |
 | 版本记录 | `/opt/sub-store/.version` |
 | systemd 服务 | `/etc/systemd/system/sub-store.service` |
-| 前端监听 | 默认 `127.0.0.1:3000`（安装时可选公网 `0.0.0.0` 及自定义端口） |
-| 后端内部监听 | 固定 `127.0.0.1:3001`（由前端按 API 密钥路径代理，不直接暴露公网） |
+| 服务监听 | 单端口合并模式（`SUB_STORE_BACKEND_MERGE=true`），默认 `127.0.0.1:3001`（安装时可选 `0.0.0.0` 及自定义端口） |
 | 备份目录 | `/root/backups/sub-store`（文件名 `sub-store-backup-<版本>-<时间>.tar.gz`，默认保留最近 7 份） |
 | 全局命令 | `/usr/local/bin/sub-store-ctl`（`install` 成功后自动安装，`uninstall` 时自动移除） |
 | 运行用户 | `sub-store`（系统用户） |
@@ -43,9 +42,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/wlmxenl/net_tools/main/scrip
 | 子命令 | 说明 |
 | --- | --- |
 | （无参数） | 进入循环交互菜单（1 安装 / 2 检测版本 / 3 升级 / 4 备份 / 5 恢复 / 6 实时日志 / 7 卸载 / 8 更新脚本 / 0 退出） |
-| `install [选项]` | 安装 Sub-Store（前端默认 `127.0.0.1:3000`，后端默认 `127.0.0.1:3001`，API 路径缺省随机生成），成功后自动注册 `/usr/local/bin/sub-store-ctl` |
-| `check`、`version` | 检测本地前后端版本与 GitHub 最新版本，不执行升级 |
-| `upgrade [--force]` | 升级前后端到最新版（别名 `update`）；升级前自动检查 Node.js 并停服备份，启动失败自动回滚 |
+| `install [选项]` | 安装 Sub-Store（单端口合并模式，默认 `127.0.0.1:3001`，默认纯后端不托管前端，API 路径缺省随机生成），成功后自动注册 `/usr/local/bin/sub-store-ctl` |
+| `check`、`version` | 检测本地组件版本、运行模式、安全状态与 GitHub 最新版本，不执行升级 |
+| `upgrade [--force]` | 升级到最新版（别名 `update`）；升级前自动检查 Node.js 并停服备份，若检测到旧版双端口配置未加固会引导迁移或自动加固，启动失败自动回滚 |
 | `backup` | 停服做一致性备份（打包 `data/` 与 `sub-store.env`），完成后自动重启服务并清理过期备份 |
 | `restore [FILE\|--latest] [-y\|--yes]` | 从备份归档恢复 `data/` 与 `sub-store.env`；不传文件参数时交互选择 |
 | `uninstall [-y\|--yes]` | 自动备份现有数据后彻底卸载（删除服务、`/opt/sub-store`、`/usr/local/bin/sub-store-ctl`、临时文件与 `sub-store` 用户及同名组），保留 `/root/backups/sub-store` 与系统 Node.js |
@@ -58,11 +57,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/wlmxenl/net_tools/main/scrip
 # 交互菜单
 bash sub-store-ctl.sh
 
-# 安装（交互输入监听地址、端口与 API 路径）
+# 安装（交互输入监听地址、端口、API 路径与是否托管本地前端）
 bash sub-store-ctl.sh install
 
-# 通过参数直接安装
-bash sub-store-ctl.sh install --addr 127.0.0.1 --port 3000 --api-port 3001 --api-path /mySecretPath
+# 通过参数直接安装（默认纯后端模式，根路径 / 返回 404）
+bash sub-store-ctl.sh install --addr 127.0.0.1 --port 3001 --api-path /mySecretPath
+
+# 启用本地前端托管安装（单端口合并模式）
+bash sub-store-ctl.sh install --addr 127.0.0.1 --port 3001 --api-path /mySecretPath --with-frontend
 
 # 检测版本 / 升级（安装完成后可直接用全局命令 sub-store-ctl）
 sub-store-ctl check
@@ -86,22 +88,53 @@ bash sub-store-ctl.sh uninstall -y
 
 | 名称 | 作用 | 默认值 |
 | --- | --- | --- |
-| `--addr ADDR` | 安装时指定前端监听地址（`127.0.0.1` 或 `0.0.0.0`） | `127.0.0.1` |
-| `--port PORT` | 安装时指定前端监听端口（范围 `1024-65535`） | `3000` |
-| `--api-port PORT` | 安装时指定后端内部监听端口（固定绑定 `127.0.0.1`，不能与 `--port` 相同） | `3001` |
-| `--api-path PATH` | 安装时指定后端 API 密钥路径（仅允许 `/[A-Za-z0-9._-]+`，禁用 `/share`） | 随机生成 |
+| `--addr ADDR` | 安装时指定监听地址（`127.0.0.1` 或 `0.0.0.0`） | `127.0.0.1` |
+| `--port PORT` | 安装时指定监听端口（单端口合并模式，范围 `1024-65535`） | `3001` |
+| `--api-path PATH` | 安装时指定后端 API 密钥路径（仅允许 `/[A-Za-z0-9._-]+`，禁用 `/share`、`/api`、`/download`） | 随机生成 |
+| `--with-frontend` | 启用本地前端静态文件托管（单端口合并模式） | 关闭 |
+| `--no-frontend` | 显式禁用本地前端托管（纯后端模式，根路径 `/` 返回 `404`） | 默认 |
+| `--cors ORIGINS` | 自定义 `SUB_STORE_CORS_ALLOWED_ORIGINS`（逗号分隔） | Sub-Store 默认值 |
 | `LISTEN_ADDR` / `SUB_STORE_ADDR` | 同 `--addr`，未传 `--addr` 时生效 | `127.0.0.1` |
-| `SUB_STORE_PORT` | 同 `--port`，未传 `--port` 时生效 | `3000` |
-| `SUB_STORE_API_PORT` | 同 `--api-port`，未传 `--api-port` 时生效 | `3001` |
+| `SUB_STORE_PORT` | 同 `--port`，未传 `--port` 时生效 | `3001` |
 | `SUB_STORE_API_PATH` | 同 `--api-path`，未传 `--api-path` 时生效 | 随机生成 |
+| `SUB_STORE_WITH_FRONTEND` | 是否启用本地前端（`1/0` 或 `true/false`），未传 `--with-frontend`/`--no-frontend` 时生效 | `0` |
+| `SUB_STORE_CORS_ALLOWED_ORIGINS` | 同 `--cors`，未传 `--cors` 时生效 | Sub-Store 默认值 |
 | `BACKUP_KEEP_COUNT` | 备份保留份数 | `7` |
 | `-y`、`--yes` | 跳过 `restore` / `uninstall` 的交互确认，用于非交互场景 | 关闭 |
 
+> `--api-port` 与 `SUB_STORE_API_PORT` 已废弃。脚本现统一采用单端口合并模式（`SUB_STORE_BACKEND_MERGE=true`），避免出现未受密钥路径保护的独立后端端口。
+
+## 安全与反向代理
+
+- **为什么默认使用单端口合并 + 纯后端模式**：启用 `SUB_STORE_BACKEND_MERGE=true` 且不设置 `SUB_STORE_FRONTEND_PATH` 时，根路径 `/`、未带密钥路径的 `/api/*` 与 `/download/*`、以及无有效令牌的 `/share/*` **全部返回 `404`**，从服务端杜绝直接访问域名即打开面板或读取数据的风险。
+- **官方在线前端管理入口**：安装完成后，使用官方前端连接你的反代域名（默认 CORS 白名单已放行 `https://sub.xream.eu.org`）：
+  `https://sub.xream.eu.org/?api=https://域名/<API路径>`
+- **启用本地前端托管时的注意事项**：若使用 `--with-frontend`，根路径 `/` 会返回前端页面，且打开带 `?api=` 的链接后浏览器会将后端地址缓存在 `localStorage.hostAPI`，后续直接访问域名会自动加载数据。此时无密钥路径的 `/api/*`、`/download/*` 与无令牌的 `/share/*` 仍会被拦截返回 `404`。
+- **环境变量真值坑位**：Sub-Store 对 `SUB_STORE_BACKEND_MERGE`、`SUB_STORE_BACKEND_PREFIX`、`SUB_STORE_FRONTEND_PATH` 按 JavaScript 非空字符串判断启用，如需禁用必须注释或删除对应行，**切勿写成 `false` 或 `0`**。
+
+Nginx 反向代理示例：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:3001;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+Caddy 反向代理示例：
+
+```caddyfile
+sub.example.com {
+    reverse_proxy 127.0.0.1:3001
+}
+```
+
 ## 注意
 
-- 后端 API 固定监听 `127.0.0.1:<api-port>`，前端服务会将 `<api-path>/api/*`、`<api-path>/download/*` 与带令牌的 `/share/:type/:name` 代理到后端。使用 Nginx / Caddy 反向代理时，只需转发至前端端口（默认 `http://127.0.0.1:3000`）。
-- 首次访问面板请使用安装完成时输出的带 `?api=` 参数链接（如 `https://域名/?api=https://域名/<API路径>`），以便前端自动保存后端地址。
 - `backup` 只打包 `/opt/sub-store/data` 与 `/opt/sub-store/sub-store.env`（包含监听地址、端口、API 密钥路径及自定义环境变量）。`sub-store.service` 仅作为静态启动模板，不包含业务配置，因此不纳入备份。
-- `upgrade` 只替换前后端程序并刷新 `sub-store.service`（确保 `node` 路径最新），不会覆盖 `/opt/sub-store/sub-store.env`。
-- `restore` 需在已安装 Sub-Store 的基础上执行，恢复时一并还原 `data/` 与 `sub-store.env`；非交互环境必须指定备份文件或 `--latest`，并附加 `-y`。
+- `upgrade` 只替换程序文件并刷新 `sub-store.service`（确保 `node` 路径最新），默认不覆盖自定义的 `sub-store.env`。但若检测到旧版双端口配置未启用 `SUB_STORE_BACKEND_MERGE` 或 `SUB_STORE_BACKEND_PREFIX`，交互模式下会引导迁移到单端口合并模式（推荐）或仅启用 `SUB_STORE_BACKEND_PREFIX=true`；非交互模式下会自动追加 `SUB_STORE_BACKEND_PREFIX=true` 立即阻断无密钥路径访问。
+- `restore` 需在已安装 Sub-Store 的基础上执行，恢复时一并还原 `data/` 与 `sub-store.env`（兼容旧版双端口备份；恢复未加固的旧备份时会自动追加 `SUB_STORE_BACKEND_PREFIX=true`，若备份启用了本地前端且当前缺失前端文件则自动拉取）。非交互环境必须指定备份文件或 `--latest`，并附加 `-y`。
 - `uninstall` 会在删除前自动将现有 `data/` 与 `sub-store.env` 备份到 `/root/backups/sub-store`，随后清理其余所有由脚本创建的文件、服务、临时目录及用户/组；系统 Node.js 运行环境保留不卸载；非交互环境必须附加 `-y`。
